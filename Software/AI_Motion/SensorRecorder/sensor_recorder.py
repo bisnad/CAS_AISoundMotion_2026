@@ -54,7 +54,8 @@ class OscReceiver:
         self.thread.join()
     
     def receive(self, addr, *args):
-        self.msg_queue.put((time.time(), addr, args))
+        if(len(args) > 0):
+            self.msg_queue.put((time.time(), addr, args))
 
 """
 Motion Recorder
