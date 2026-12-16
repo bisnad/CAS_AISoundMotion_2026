@@ -21,11 +21,13 @@ Setup Motion Player
 
 # CAS AIforMotion Mocap Files
 
-motion_player.config["file_name"] = "data/mocap/Surma_50hz_04.12.2026.fbx"
+"""
+#motion_player.config["file_name"] = "data/mocap/Surma_50hz_04.12.2026.fbx"
 #motion_player.config["file_name"] = "data/mocap/Milena_50hz_04.12.2026.fbx"
 #motion_player.config["file_name"] = "data/mocap/Fatih_50hz_04.12.2026.fbx"
 motion_player.config["fps"] = 50
 motion_player.config["topology_file_name"] = None
+"""
 
 """
 # Example FBX
@@ -36,10 +38,15 @@ motion_player.config["topology_file_name"] = None
 
 """
 # Example NPZ
-motion_player.config["file_name"] = "data/mocap/Muriel_Take4_Blumen_Baile.npz" 
-motion_player.config["fps"] = 50
-motion_player.config["topology_file_name"] = "data/configs/Mediapipe_config.json"
+motion_player.config["file_name"] = "data/mocap/Muriel_Take2_Hibr_II.npz" 
+motion_player.config["fps"] = 30
+motion_player.config["topology_file_name"] = "data/configs/XSensLive_config.json"
 """
+
+# Eleni
+motion_player.config["file_name"] = "data/mocap/Eline_Session-002.npz" 
+motion_player.config["fps"] = 30
+motion_player.config["topology_file_name"] = "data/configs/XSensLive_config.json"
 
 
 player = motion_player.MotionPlayer(motion_player.config)

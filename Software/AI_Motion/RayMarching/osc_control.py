@@ -192,7 +192,7 @@ class OscControl():
 
     def setVisCamAngle(self, address, *args):
         
-        angle = np.array(args)
+        angle = args[0]
 
         self.visualization.setCamAngle(angle)
         

@@ -1,1312 +1,904 @@
-"""
-Same as audio_vae_vocos_cnn_v3.5 but with perceptual loss instead of simple MSE less on mel spectra
-"""
-
-"""
-Imports
-"""
+# -------------------------------------------------------------------------------------------------
+# Audio Autoencoder - Training (1792-sample encoder window, causal streaming decoder, frozen Vocos)
+# -------------------------------------------------------------------------------------------------
 
 import torch
 from torch import nn
-from torch.utils.data import Dataset
-from torch.utils.data import DataLoader
-from collections import OrderedDict
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
 import torchaudio
-import simpleaudio as sa
 import numpy as np
-import random
-import glob
+import random, os, time, csv, math
 from matplotlib import pyplot as plt
-import os, time
-import json
-import csv
-
+from matplotlib.colors import hsv_to_rgb
+from sklearn.manifold import TSNE
 from vocos import Vocos
-
 import auraloss
 
 
+# -------------------------------------------------------------------------------------------------
+# Compute Unit
+# -------------------------------------------------------------------------------------------------
+
+if torch.cuda.is_available():
+    device = 'cuda'
+elif torch.backends.mps.is_available():
+    device = 'mps'
+else:
+    device = 'cpu'
+print(f'Using {device} device (torch {torch.__version__})')
+
+
+# -------------------------------------------------------------------------------------------------
+# Conditional macOS / MPS handling
+# -------------------------------------------------------------------------------------------------
+
+force_fft_on_cpu = None           # None = auto-detect by probing; True/False = force
+force_safe_copies = None          # None = auto (MPS or FFT fallback); True/False = force
+
+
+def device_supports_fft(dev):
+    """Probe the FFT ops (forward and backward) on the given device."""
+    if dev == 'cpu':
+        return True
+    try:
+        n_fft, hop = 1024, 256
+        x = torch.rand(1, 8192, device=dev, requires_grad=True)
+        win = torch.hann_window(n_fft, device=dev)
+        spec = torch.stft(x, n_fft, hop_length=hop, win_length=n_fft, window=win,
+                          center=True, return_complex=True)
+        _ = torch.fft.irfft(spec, n_fft, dim=1, norm="backward")
+        _ = torch.istft(spec, n_fft, hop_length=hop, win_length=n_fft, window=win)
+        spec.abs().sum().backward()
+        if dev == 'mps':
+            torch.mps.synchronize()
+        elif dev == 'cuda':
+            torch.cuda.synchronize()
+        return True
+    except (NotImplementedError, RuntimeError) as e:
+        print(f"FFT probe failed on {dev}: {str(e).splitlines()[0]}")
+        return False
+
+
+if force_fft_on_cpu is None:
+    fft_on_cpu = not device_supports_fft(device)
+else:
+    fft_on_cpu = bool(force_fft_on_cpu)
+
+if force_safe_copies is None:
+    safe_copies = (device == 'mps') or fft_on_cpu
+else:
+    safe_copies = bool(force_safe_copies)
+
+if fft_on_cpu:
+    print(f"FFT ops not available on {device}: mel extraction and Vocos ISTFT head run on CPU "
+          f"(everything else stays on {device}).")
+else:
+    print(f"FFT ops available on {device}: running everything on {device}.")
+
+print("Employ Safe Slice Copies" if safe_copies else "No Safe Slice Copies Necessary")
+
+
+def safe(x):
+    """Independent contiguous copy of a (possibly sliced) tensor on MPS; identity otherwise."""
+    return x.clone().contiguous() if safe_copies else x
+
+
+if device == 'cuda':
+    torch.backends.cudnn.benchmark = True
+
+
+# -------------------------------------------------------------------------------------------------
+# Audio Settings
+# -------------------------------------------------------------------------------------------------
+
+# Muriel
+audio_data_path = "C:/Users/dbisig/Projects/Premiere/Data/Audio/Stocos/"
+audio_data_files = ["Take4_Blumen_Baile_HQ_audio_crop_48khz.wav"]
+audio_valid_ranges = [[-1.0, -1.0]]
+
+
 """
-Compute Device
+# Diane
+audio_data_path = "E:/Data/audio/Diane/48khz/"
+audio_data_files = ["4d69949b.wav"]
+audio_valid_ranges = [[-1.0, -1.0]]
 """
 
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-print('Using {} device'.format(device))
-
 """
-Audio Settings
-"""
-
-audio_file_path = "E:/Data/audio/Diane/48khz/"
-audio_files = ["4d69949b.wav"]
-
-audio_sample_rate = 48000 # numer of audio samples per sec
-audio_channels = 1
-
-audio_window_length_vocos = 65280 # 256 mel frames worth of audio
-audio_window_length_vae = 1792 # 8 mel frames worth of audio
-audio_mel_count_vocos = None # will be calculated
-audio_mel_count_vae = None
-audio_window_offset = 960 # don't change if this vae will later be used for the motion2audio transformer model
-
-"""
-Fix Seeds
+# Eleni
+audio_data_path = "E:/Data/audio/Eleni/48khz/"
+audio_data_files = ["4_5870821179501060412.wav"]
+audio_valid_ranges = [[-1.0, -1.0]]
 """
 
-def set_all_seeds(seed: int):
-    # Python's built-in RNG
-    random.seed(seed)
-    # NumPy RNG
-    np.random.seed(seed)
-    # PyTorch RNG (CPU)
-    torch.manual_seed(seed)
-    # PyTorch RNG (CUDA)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)  # for multi-GPU
-    # (optional) PyTorch backend for deterministic behavior
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
-set_all_seeds(42)
-
 """
-Vocoder Model
+# Tim
+audio_data_path = "E:/Data/audio/Tim/48khz/"
+audio_data_files = ["SajuHariPlacePrizeEntry2010.wav"]
+audio_valid_ranges = [[-1.0, -1.0]]
 """
 
-vocos = Vocos.from_pretrained("kittn/vocos-mel-48khz-alpha1").to(device)
+audio_sample_rate = 48000
+audio_mel_count_vocos = 256                # mel frames per Vocos window (training excerpt length)
+audio_mel_count_vae = 8                    # mel frames per encoder group; must divide audio_mel_count_vocos
+audio_window_length_vocos = None # Computed automatically from the mel counts and the Vocos hop size
+audio_window_length_vae = None # Computed automatically from the mel counts and the Vocos hop size
 
-# freeze model parameters
-for param in vocos.parameters():
-    param.requires_grad = False
+mel_floor = -11.5                          # ~ln(1e-5); log-mels are clamped to this value (silence)
 
-# determine number of mel spectra procuced by waveform of length audio_window_length_vocos
-vocoder_features = vocos.feature_extractor(torch.rand(size=(1, audio_window_length_vocos), dtype=torch.float32).to(device))
-audio_mel_count_vocos = vocoder_features.shape[-1]
-audio_mel_filter_count = vocoder_features.shape[1]
+# -------------------------------------------------------------------------------------------------
+# Save Paths
+# -------------------------------------------------------------------------------------------------
 
-print("audio_mel_count_vocos ", audio_mel_count_vocos, " audio_mel_filter_count ", audio_mel_filter_count)
+save_path = "results/Muriel_Blumen_Baile_audio_vae_vocos_cnn_ld32_kld0.1"
+save_weights_path = os.path.join(save_path, "weights/")
+save_history_path = os.path.join(save_path, "histories/")
+save_audio_path = os.path.join(save_path, "audio/")
+for p in (save_weights_path, save_history_path, save_audio_path):
+    os.makedirs(p, exist_ok=True)
 
-# assert that the waveform length for vocos feature extraction is the same as the waveform length after vocos decodes the features
-assert vocos.decode(vocoder_features).shape[-1] == audio_window_length_vocos, "the length of the waveform that vocos encodes into mels and decodes from mels must be identical"
 
-# determine number of mel spectra procuced by waveform of length audio_window_length_vae
-vocoder_features = vocos.feature_extractor(torch.rand(size=(1, audio_window_length_vae), dtype=torch.float32).to(device))
-audio_mel_count_vae = vocoder_features.shape[-1]
-audio_mel_filter_count = vocoder_features.shape[1]
+# -------------------------------------------------------------------------------------------------
+# Model Settings
+# -------------------------------------------------------------------------------------------------
 
-print("audio_mel_count_vae ", audio_mel_count_vae, " audio_mel_filter_count ", audio_mel_filter_count)
+latent_channels = 32                       # latent channels per latent frame (time is downsampled 4x)
+conv_channel_counts = [32, 64, 128, 256]
+conv_strides = [(2, 1), (2, 2), (2, 1), (2, 2)]   # (freq, time); freq 128 -> 8, time /4
+bottleneck_width = 512
+time_downsample = 4                        # product of the time strides, keep consistent with conv_strides
 
-#assert that the number of mels spectra produced by Vocos is an integer multiple of the number of mels consumed by the vae
-assert audio_mel_count_vocos % audio_mel_count_vae == 0, "vocos mel count must be an integer multiple of vae mel count "
 
-audio_vae_mels_per_vocos_mels = audio_mel_count_vocos // audio_mel_count_vae
+# -------------------------------------------------------------------------------------------------
+# Training Settings
+# -------------------------------------------------------------------------------------------------
 
-# assert that the waveform length for vocos feature extraction is the same as the waveform length after vocos decodes the features
-assert vocos.decode(vocoder_features).shape[-1] == audio_window_length_vae, "the length of the waveform that vocos encodes into mels and decodes from mels must be identical"
+gain_aug_db = 6.0                          # random gain augmentation, uniform in +/- this many dB
+batch_size = 32                            # excerpts per training batch
+epochs = 400                               # number of training epochs
 
-"""
-VAE Model Settings
-"""
+excerpts_per_epoch = 1000                  # random training excerpts drawn per epoch
+test_excerpt_count = 128                   # fixed excerpts drawn from the held-out test region
+test_fraction = 0.1                        # last 10% of each file is held out (time-separated)
 
-latent_dim = 32
-vae_conv_channel_counts = [ 16, 32, 64, 128 ]
-vae_conv_kernel_size = (5, 3)
-vae_dense_layer_sizes = [ 512 ]
+lr_gen = 5e-4                              # AdamW learning rate of encoder and decoder
+lr_final_factor = 0.01                     # cosine schedule decays the learning rate to this fraction
+grad_clip = 1.0                            # max gradient norm
+
+rec_loss_scale = 5.0                       # global multiplier on the sum of all weighted reconstruction losses (the KL term is not scaled)
+w_mel = 0.5                                # weight of the L1 loss between original and reconstructed log-mels
+w_stft = 0.5                               # weight of the multi-resolution mel STFT loss on the waveform
+w_lin = 0.5                                # weight of the multi-resolution log linear-magnitude spectrogram loss on the waveform (L1)
+w_flat = 0.5                               # weight of the spectral flatness loss on the waveform (L1 of per-band flatness in dB)
+
+mr_stft_n_bins = 128                        # mel bins of the multi-resolution mel STFT loss
+mr_stft_perceptual = True                   # perceptual (A-weighting style) pre-filtering in the mel STFT loss
+lin_mr_n_res = 3                            # number of resolutions of the linear-magnitude loss (FFT size doubles per resolution)
+lin_mr_min_fft = 512                        # smallest FFT size of the linear-magnitude loss (512, 1024, 2048)
+lin_mr_n_bands = 0                          # pooled frequency bands; 0 = use all FFT bins
+flat_n_fft = 2048                           # FFT size of the spectral flatness loss
+flat_n_bands = 8                            # log-spaced frequency bands in which flatness is measured
+flat_db_div = 10.0                          # dB normalization of the flatness error
+
+# beta cycle
+ae_beta_cycle_duration = 100               # length of one KL-weight (beta) cycle in epochs
+ae_beta_min_const_duration = 20            # epochs at the start of each cycle with beta held at its minimum
+ae_beta_max_const_duration = 20            # epochs at the end of each cycle with beta held at its maximum
+ae_min_beta = 0.0                          # smallest KL weight (no KL pressure)
+ae_max_beta = 0.1                          # largest KL weight
 
 save_weights = True
 load_weights = False
-encoder_weights_file = "results/weights/encoder_weights_epoch_400"
-decoder_weights_file = "results/weights/decoder_weights_epoch_400"
-
-"""
-Training Settings
-"""
-
-data_count = 100000 # 100000
-batch_size = 32
-
-
-train_percentage = 0.9 # train / test split
-test_percentage  = 0.1
-ae_learning_rate = 1e-4
-ae_rec_loss_scale = 5.0
-ae_beta = 0.0 # will be calculated
-ae_beta_cycle_duration = 100
-ae_beta_min_const_duration = 20
-ae_beta_max_const_duration = 20
-ae_min_beta = 0.0
-ae_max_beta = 0.1
-
-
-epochs = 400
 model_save_interval = 50
-save_history = True
-
-"""
-Create Dataset
-"""
-
-class AudioDataset(Dataset):
-    def __init__(self, audio_file_path, audio_files, audio_window_length_vocos, audio_data_count):
-        self.audio_file_path = audio_file_path
-        self.audio_files = audio_files
-        self.audio_window_length_vocos = audio_window_length_vocos
-        self.audio_data_count = audio_data_count
-        
-        self.audio_waveforms = []
-        
-        for audio_file in self.audio_files:
-            audio_waveform, _ = torchaudio.load(self.audio_file_path + "/" + audio_file)
-            self.audio_waveforms.append(audio_waveform)
-    
-    def __len__(self):
-        return self.audio_data_count
-    
-    def __getitem__(self, idx):
-        
-        audio_index = torch.randint(0, len(self.audio_waveforms), size=(1,))
-        audio_waveform = self.audio_waveforms[audio_index]
-        
-        audio_length = audio_waveform.shape[1]
-        audio_excerpt_start = torch.randint(0, audio_length - self.audio_window_length_vocos, size=(1,))
-        audio_excerpt = audio_waveform[:, audio_excerpt_start:audio_excerpt_start+self.audio_window_length_vocos]
-        audio_excerpt = audio_excerpt[0]
-        
-        return audio_excerpt
-
-
-full_dataset = AudioDataset(audio_file_path, audio_files, audio_window_length_vocos, data_count)
-dataset_size = len(full_dataset)
-
-data_item = full_dataset[0]
-
-print("data_item s ", data_item.shape)
-
-dataloader = DataLoader(full_dataset, batch_size=batch_size, shuffle=True)
-
-batch_x = next(iter(dataloader))
-
-print("batch_x s ", batch_x.shape)
-
-# test conversion of audio waveform into vocos mel spectra
-
-audio_batch = next(iter(dataloader)).to(device)
-audio_batch_mels = vocos.feature_extractor(audio_batch.unsqueeze(1))
-
-print("audio_batch s ", audio_batch.shape)
-print("audio_batch_mels s ", audio_batch_mels.shape)
-
-"""
-Create Models
-"""
-
-# create encoder model
-
-class Encoder(nn.Module):
-    
-    def __init__(self, latent_dim, mel_count, mel_filter_count, conv_channel_counts, conv_kernel_size, dense_layer_sizes):
-        super().__init__()
-        
-        self.latent_dim = latent_dim
-        self.mel_count = mel_count
-        self.mel_filter_count = mel_filter_count
-        self.conv_channel_counts = conv_channel_counts
-        self.conv_kernel_size = conv_kernel_size
-        self.dense_layer_sizes = dense_layer_sizes
-        
-        # create convolutional layers
-        self.conv_layers = nn.ModuleList()
-        
-        stride = ((self.conv_kernel_size[0] - 1) // 2, (self.conv_kernel_size[1] - 1) // 2)
-        
-        #print("conv_kernel_size ", conv_kernel_size)
-        #print("stride ", stride)
-        
-        padding = stride
-        
-        self.conv_layers.append(nn.Conv2d(1, conv_channel_counts[0], self.conv_kernel_size, stride=stride, padding=padding))
-        self.conv_layers.append(nn.LeakyReLU(0.2))
-        self.conv_layers.append(nn.BatchNorm2d(conv_channel_counts[0]))
-        
-        conv_layer_count = len(conv_channel_counts)
-        for layer_index in range(1, conv_layer_count):
-            self.conv_layers.append(nn.Conv2d(conv_channel_counts[layer_index-1], conv_channel_counts[layer_index], self.conv_kernel_size, stride=stride, padding=padding))
-            self.conv_layers.append(nn.LeakyReLU(0.2))
-            self.conv_layers.append(nn.BatchNorm2d(conv_channel_counts[layer_index]))
-
-        self.flatten = nn.Flatten()
-        
-        # create dense layers
-        self.dense_layers = nn.ModuleList()
-        
-        last_conv_layer_size_x = int(mel_filter_count // np.power(stride[0], len(conv_channel_counts)))
-        last_conv_layer_size_y = int(mel_count // np.power(stride[1], len(conv_channel_counts)))
-        
-        #print("last_conv_layer_size_x ", last_conv_layer_size_x)
-        #print("last_conv_layer_size_y ", last_conv_layer_size_y)
-        
-        preflattened_size = [conv_channel_counts[-1], last_conv_layer_size_x, last_conv_layer_size_y]
-        
-        #print("preflattened_size ", preflattened_size)
-        
-        dense_layer_input_size = conv_channel_counts[-1] * last_conv_layer_size_x * last_conv_layer_size_y
-        
-        #print("dense_layer_input_size ", dense_layer_input_size)
-        #print("self.dense_layer_sizes[0] ", self.dense_layer_sizes[0])
-        
-        self.dense_layers.append(nn.Linear(dense_layer_input_size, self.dense_layer_sizes[0]))
-        self.dense_layers.append(nn.ReLU())
-        
-        dense_layer_count = len(dense_layer_sizes)
-        for layer_index in range(1, dense_layer_count):
-            self.dense_layers.append(nn.Linear(self.dense_layer_sizes[layer_index-1], self.dense_layer_sizes[layer_index]))
-            self.dense_layers.append(nn.ReLU())
-            
-        # create final dense layers
-        self.fc_mu = nn.Linear(self.dense_layer_sizes[-1], self.latent_dim)
-        self.fc_std = nn.Linear(self.dense_layer_sizes[-1], self.latent_dim)
-
-
-    def forward(self, x):
-        
-        #print("x0 s ", x.shape)
-        
-        for lI, layer in enumerate(self.conv_layers):
-            
-            #print("conv layer ", lI, " x in ", x.shape)
-            
-            x = layer(x)
-            
-            #print("conv layer ", lI, " x out ", x.shape)
-    
-        #print("x1 s ", x.shape)
-        
-        x = self.flatten(x)
-        
-        #print("x2 s ", x.shape)
-
-        for lI, layer in enumerate(self.dense_layers):
-            
-            #print("dense layer ", lI, " x in ", x.shape)
-            
-            x = layer(x)
-            
-            #print("dense layer ", lI, " x out ", x.shape)
-            
-        #print("x3 s ", x.shape)
-        
-        mu = self.fc_mu(x)
-        std = self.fc_std(x)
-        
-        #print("mu s ", mu.shape, " lvar s ", std.shape)
-
-        return mu, std
-    
-    def reparameterize(self, mu, std):
-        z = mu + std*torch.randn_like(std)
-        return z
-
-encoder = Encoder(latent_dim, audio_mel_count_vae, audio_mel_filter_count, vae_conv_channel_counts, vae_conv_kernel_size, vae_dense_layer_sizes).to(device)
-
-print(encoder)
-
-
-# test encoder
-audio_batch = next(iter(dataloader)).to(device)
-audio_batch_mels = vocos.feature_extractor(audio_batch.unsqueeze(1))
-audio_encoder_in = audio_batch_mels[:, :, :, -audio_mel_count_vae:]
-audio_encoder_out_mu, audio_encoder_out_std = encoder(audio_encoder_in)
-audio_encoder_out = encoder.reparameterize(audio_encoder_out_mu, audio_encoder_out_std)
-
-print("audio_batch s ", audio_batch.shape)
-print("audio_batch_mels s ", audio_batch_mels.shape)
-print("audio_encoder_in s ", audio_encoder_in.shape)
-print("audio_encoder_out_mu s ", audio_encoder_out_mu.shape)
-print("audio_encoder_out_std s ", audio_encoder_out_std.shape)
-print("audio_encoder_out s ", audio_encoder_out.shape)
-
-if load_weights and encoder_weights_file:
-    encoder.load_state_dict(torch.load(encoder_weights_file, map_location=device))
-    
-# Decoder 
-class Decoder(nn.Module):
-    
-    def __init__(self, latent_dim, mel_count, mel_filter_count, conv_channel_counts, conv_kernel_size, dense_layer_sizes):
-        super().__init__()
-        
-        self.latent_dim = latent_dim
-        self.mel_count = mel_count
-        self.mel_filter_count = mel_filter_count
-        self.conv_channel_counts = conv_channel_counts
-        self.conv_kernel_size = conv_kernel_size
-        self.dense_layer_sizes = dense_layer_sizes
-        
-        # create dense layers
-        self.dense_layers = nn.ModuleList()
-        
-        stride = ((self.conv_kernel_size[0] - 1) // 2, (self.conv_kernel_size[1] - 1) // 2)
-        
-        print("stride ", stride)
-                
-        self.dense_layers.append(nn.Linear(latent_dim, self.dense_layer_sizes[0]))
-        self.dense_layers.append(nn.ReLU())
-        
-        dense_layer_count = len(dense_layer_sizes)
-        for layer_index in range(1, dense_layer_count):
-            self.dense_layers.append(nn.Linear(self.dense_layer_sizes[layer_index-1], self.dense_layer_sizes[layer_index]))
-            self.dense_layers.append(nn.ReLU())
-            
-        last_conv_layer_size_x = int(mel_filter_count // np.power(stride[0], len(conv_channel_counts)))
-        last_conv_layer_size_y = int(mel_count // np.power(stride[1], len(conv_channel_counts)))
-        
-        #print("last_conv_layer_size_x ", last_conv_layer_size_x)
-        #print("last_conv_layer_size_y ", last_conv_layer_size_y)
-        
-        preflattened_size = [conv_channel_counts[0], last_conv_layer_size_x, last_conv_layer_size_y]
-        
-        #print("preflattened_size ", preflattened_size)
-        
-        dense_layer_output_size = conv_channel_counts[0] * last_conv_layer_size_x * last_conv_layer_size_y
-        
-        #print("dense_layer_output_size ", dense_layer_output_size)
-
-        self.dense_layers.append(nn.Linear(self.dense_layer_sizes[-1], dense_layer_output_size))
-        self.dense_layers.append(nn.ReLU())
-
-        self.unflatten = nn.Unflatten(dim=1, unflattened_size=preflattened_size)
-        
-        # create convolutional layers
-        self.conv_layers = nn.ModuleList()
-        
-        padding = stride
-        output_padding = (padding[0] - 1, padding[1] - 1) # does this universally work?
-        
-        conv_layer_count = len(conv_channel_counts)
-        for layer_index in range(1, conv_layer_count):
-            self.conv_layers.append(nn.BatchNorm2d(conv_channel_counts[layer_index-1]))
-            self.conv_layers.append(nn.ConvTranspose2d(conv_channel_counts[layer_index-1], conv_channel_counts[layer_index], self.conv_kernel_size, stride=stride, padding=padding, output_padding=output_padding))
-            self.conv_layers.append(nn.LeakyReLU(0.2))
-            
-        self.conv_layers.append(nn.BatchNorm2d(conv_channel_counts[-1]))
-        self.conv_layers.append(nn.ConvTranspose2d(conv_channel_counts[-1], 1, self.conv_kernel_size, stride=stride, padding=padding, output_padding=output_padding))
-
-    def forward(self, x):
-        
-        #print("x0 s ", x.shape)
-        
-        for lI, layer in enumerate(self.dense_layers):
-            
-            #print("dense layer ", lI, " x in ", x.shape)
-            
-            x = layer(x)
-            
-            #print("dense layer ", lI, " x out ", x.shape)
-            
-        #print("x1 s ", x.shape)
-        
-        x = self.unflatten(x)
-        
-        #print("x2 s ", x.shape)
-
-        for lI, layer in enumerate(self.conv_layers):
-            
-            #print("conv layer ", lI, " x in ", x.shape)
-            
-            x = layer(x)
-            
-            #print("conv layer ", lI, " x out ", x.shape)
-    
-        #print("x3 s ", x.shape)
-
-        return x
-    
-vae_conv_channel_counts_reversed = vae_conv_channel_counts.copy()
-vae_conv_channel_counts_reversed.reverse()
-    
-vae_dense_layer_sizes_reversed = vae_dense_layer_sizes.copy()
-vae_dense_layer_sizes_reversed.reverse()
-
-vae_conv_channel_counts_reversed
-
-decoder = Decoder(latent_dim, audio_mel_count_vae, audio_mel_filter_count, vae_conv_channel_counts_reversed, vae_conv_kernel_size, vae_dense_layer_sizes_reversed).to(device)
-
-print(decoder)
-
-# test decoder
-audio_decoder_in = audio_encoder_out
-audio_decoder_out = decoder(audio_decoder_in)
-
-audio_batch_mels.shape
-audio_decoder_out.shape
-
-audio_features = torch.cat([audio_batch_mels[:, 0, :, :-audio_mel_count_vae], audio_decoder_out[:, 0, :, :]], dim=2)
-audio_batch = vocos.decode(audio_features)
-
-print("audio_decoder_in s ", audio_decoder_in.shape)
-print("audio_decoder_out s ", audio_decoder_out.shape)
-print("audio_features s ", audio_features.shape)
-print("audio_batch s ", audio_batch.shape)
-
-if load_weights and decoder_weights_file:
-    decoder.load_state_dict(torch.load(decoder_weights_file, map_location=device))
-
-"""
-Training
-"""
-
-def calc_ae_beta_values():
-    
-    ae_beta_values = []
-
-    for e in range(epochs):
-        
-        cycle_step = e % ae_beta_cycle_duration
-        
-        #print("cycle_step ", cycle_step)
-
-        if cycle_step < ae_beta_min_const_duration:
-            ae_beta_value = ae_min_beta
-            ae_beta_values.append(ae_beta_value)
-        elif cycle_step > ae_beta_cycle_duration - ae_beta_max_const_duration:
-            ae_beta_value = ae_max_beta
-            ae_beta_values.append(ae_beta_value)
-        else:
-            lin_step = cycle_step - ae_beta_min_const_duration
-            ae_beta_value = ae_min_beta + (ae_max_beta - ae_min_beta) * lin_step / (ae_beta_cycle_duration - ae_beta_min_const_duration - ae_beta_max_const_duration)
-            ae_beta_values.append(ae_beta_value)
-            
-    return ae_beta_values
-
-ae_beta_values = calc_ae_beta_values()
-
-ae_optimizer = torch.optim.Adam(list(encoder.parameters()) + list(decoder.parameters()), lr=ae_learning_rate)
-ae_scheduler = torch.optim.lr_scheduler.StepLR(ae_optimizer, step_size=50, gamma=0.316) # reduce the learning every 100 epochs by a factor of 10
-
-mse_loss = nn.MSELoss()
-cross_entropy = nn.BCELoss()
-
-# KL Divergence
-
-def variational_loss(mu, std):
-    #returns the varialtional loss from arguments mean and standard deviation std
-    #see also: see Appendix B from VAE paper:
-    # Kingma and Welling. Auto-Encoding Variational Bayes. ICLR, 2014
-    #https://arxiv.org/abs/1312.6114
-    vl=-0.5*torch.mean(1+ 2*torch.log(std)-mu.pow(2) -(std.pow(2)))
-    return vl
-   
-def variational_loss2(mu, std):
-    #returns the varialtional loss from arguments mean and standard deviation std
-    #alternative: mean squared distance from ideal mu=0 and std=1:
-    vl=torch.mean(mu.pow(2)+(1-std).pow(2))
-    return vl
-
-# Define perceptial loss: MR-STFT with perceptual mel weighting
-perc_loss = auraloss.freq.MultiResolutionSTFTLoss(
-    fft_sizes=[1024, 2048, 8192],
-    hop_sizes=[256, 512, 2048],
-    win_lengths=[1024, 2048, 8192],
-    scale="mel",          # use mel-scaled spectrograms
-    n_bins=128,           # number of mel bins for the perceptual weighting
-    sample_rate=48000,    # set to the actual SR used (48 kHz in your code)
-    perceptual_weighting=True
-)
-
-def ae_mel_loss(y_mels, yhat_mels):
-    
-    _aml = mse_loss(yhat_mels, y_mels)
-
-    return _aml
-
-def ae_perc_loss(y_wave, yhat_wave):
-    
-    apl = perc_loss(yhat_wave, y_wave)
-    
-    return apl
-
-def ae_loss(y_wave, yhat_wave, y_mels, yhat_mels, mu, std):
-
-    # kld loss
-    _ae_kld_loss = variational_loss(mu, std)
-    
-    # ae mel_rec loss
-    _ae_mel_rec_loss = ae_mel_loss(y_mels, yhat_mels)
-    
-    # ae_perc_rec_loss
-    _ae_perc_rec_loss = ae_perc_loss(y_wave, yhat_wave)
-    
-    _total_loss = 0.0
-    _total_loss += _ae_mel_rec_loss * ae_rec_loss_scale * 0.5
-    _total_loss += _ae_perc_rec_loss * ae_rec_loss_scale * 0.5
-    _total_loss += _ae_kld_loss * ae_beta
-    
-    return _total_loss, _ae_mel_rec_loss, _ae_perc_rec_loss, _ae_kld_loss
-
-
-def ae_train_step(y_wave):
-    
-    #print("y_wave s ", y_wave.shape)
-    
-    batch_size = y_wave.shape[0]
-
-    y_mels = vocos.feature_extractor(y_wave)
-    
-    #print("y_mels s ", y_mels.shape)
-    
-    # regroup mels
-    # from: batch_size, 1, audio_mel_filter_count, audio_mel_count_vocos
-    # to: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-    y_mels_regrouped = y_mels.reshape(batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae)   
-    
-    #print("y_mels_regrouped s ", y_mels_regrouped.shape)
-    
-    # permute tensor so that audio_mel_group_count can be combined with batch size
-    # from: batch_size,1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-    # to: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-    y_mels_regrouped = y_mels_regrouped.permute(0, 3, 1, 2, 4) 
-    
-    #print("y_mels_regrouped 2 s ", y_mels_regrouped.shape)
-    
-    # reshape tensor to combine batch_size and audio_vae_mels_per_vocos_mels
-    # from: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-    # to: batch_size x audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-    y_mels_regrouped = y_mels_regrouped.reshape(-1, 1, audio_mel_filter_count, audio_mel_count_vae)
-    
-    #print("y_mels_regrouped 3 s ", y_mels_regrouped.shape)
-    
-    # encode mels 
-    audio_encoder_out_mu, audio_encoder_out_std = encoder(y_mels_regrouped)
-    
-    #print("audio_encoder_out_mu s ", audio_encoder_out_mu.shape)
-
-    mu = audio_encoder_out_mu
-    std = torch.nn.functional.softplus(audio_encoder_out_std) + 1e-6
-    decoder_input = encoder.reparameterize(mu, std)
-    
-    #print("decoder_input s ", decoder_input.shape)
-    
-    # kld loss
-    _ae_kld_loss = variational_loss(mu, std)
- 
-    yhat_mels_regrouped = decoder(decoder_input)
-    
-    #print("yhat_mels_regrouped s ", yhat_mels_regrouped.shape)
-    
-    # ae mel rec loss
-    _ae_mel_rec_loss = ae_mel_loss(y_mels_regrouped, yhat_mels_regrouped)
-    
-    # convert the mel grouping back to original
-    # from: batch_size x audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-    # to: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-    yhat_mels = yhat_mels_regrouped.reshape(batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae) 
-    
-    #print("yhat_mels s ", yhat_mels.shape)
-    
-    # from: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae        
-    # to: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-    yhat_mels = yhat_mels.permute(0, 2, 3, 1, 4) 
-    
-    #print("yhat_mels 2 s ", yhat_mels.shape)
-    
-    # from: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-    # to: batch_size, 1, audio_mel_filter_count, audio_mel_count_vocos
-    yhat_mels = yhat_mels.reshape(batch_size, audio_mel_filter_count, audio_mel_count_vocos) 
-    
-    #print("yhat_mels 3 s ", yhat_mels.shape)
-    
-    yhat_wave = vocos.decode(yhat_mels)
-    
-    #print("yhat_wave s ", yhat_wave.shape)
-    
-    # ae perc rec loss
-    _ae_perc_rec_loss = ae_perc_loss(y_wave, yhat_wave.unsqueeze(1))
-
-    _total_loss = 0.0
-    _total_loss += _ae_mel_rec_loss * ae_rec_loss_scale * 0.5
-    _total_loss += _ae_perc_rec_loss * ae_rec_loss_scale * 0.5
-    _total_loss += _ae_kld_loss * ae_beta
-
-    # Backpropagation
-    ae_optimizer.zero_grad()
-    _total_loss.backward()
-    
-    #torch.nn.utils.clip_grad_norm(encoder.parameters(), 0.01)
-    #torch.nn.utils.clip_grad_norm(decoder.parameters(), 0.01)
-
-    ae_optimizer.step()
-    
-    return _total_loss, _ae_mel_rec_loss, _ae_perc_rec_loss, _ae_kld_loss
-
-# ae_train_step
-
-audio_batch = next(iter(dataloader)).to(device)
-test_loss = ae_train_step(audio_batch)
-
-def train(dataloader, epochs):
-    
-    global ae_beta
-    
-    loss_history = {}
-    loss_history["ae train"] = []
-    loss_history["ae mel"] = []
-    loss_history["ae perc"] = []
-    loss_history["ae kld"] = []
-    
-    for epoch in range(epochs):
-
-        start = time.time()
-        
-        ae_beta = ae_beta_values[epoch]
-        
-        #print("ae_kld_loss_scale ", ae_kld_loss_scale)
-        
-        ae_train_loss_per_epoch = []
-        ae_mel_loss_per_epoch = []
-        ae_perc_loss_per_epoch = []
-        ae_kld_loss_per_epoch = []
-        
-        for train_batch in dataloader:
-            train_batch = train_batch.unsqueeze(1).to(device)
-            
-            _ae_loss, _ae_mel_loss, _ae_perc_loss, _ae_kld_loss = ae_train_step(train_batch)
-            
-            _ae_loss = _ae_loss.detach().cpu().numpy()
-            _ae_mel_loss = _ae_mel_loss.detach().cpu().numpy()
-            _ae_perc_loss = _ae_perc_loss.detach().cpu().numpy()
-            _ae_kld_loss = _ae_kld_loss.detach().cpu().numpy()
-            
-            #print("_ae_prior_loss ", _ae_prior_loss)
-            
-            ae_train_loss_per_epoch.append(_ae_loss)
-            ae_mel_loss_per_epoch.append(_ae_mel_loss)
-            ae_perc_loss_per_epoch.append(_ae_perc_loss)
-            ae_kld_loss_per_epoch.append(_ae_kld_loss)
-
-        ae_train_loss_per_epoch = np.mean(np.array(ae_train_loss_per_epoch))
-        ae_mel_loss_per_epoch = np.mean(np.array(ae_mel_loss_per_epoch))
-        ae_perc_loss_per_epoch = np.mean(np.array(ae_perc_loss_per_epoch))
-        ae_kld_loss_per_epoch = np.mean(np.array(ae_kld_loss_per_epoch))
-        
-        if epoch % model_save_interval == 0 and save_weights == True:
-            torch.save(encoder.state_dict(), "results/weights/encoder_weights_epoch_{}".format(epoch))
-            torch.save(decoder.state_dict(), "results/weights/decoder_weights_epoch_{}".format(epoch))
-        
-        loss_history["ae train"].append(ae_train_loss_per_epoch)
-        loss_history["ae mel"].append(ae_mel_loss_per_epoch)
-        loss_history["ae perc"].append(ae_perc_loss_per_epoch)
-        loss_history["ae kld"].append(ae_kld_loss_per_epoch)
-        
-        print ('epoch {} : ae train: {:01.4f} mel {:01.4f} perc {:01.4f} kld {:01.4f} time {:01.2f}'.format(epoch + 1, ae_train_loss_per_epoch, ae_mel_loss_per_epoch, ae_perc_loss_per_epoch, ae_kld_loss_per_epoch, time.time()-start))
-    
-        ae_scheduler.step()
-        
-    return loss_history
-
-# fit model
-loss_history = train(dataloader, epochs)
-
-def save_loss_as_image(loss_history, image_file_name):
-    keys = list(loss_history.keys())
-    epochs = len(loss_history[keys[0]])
-    
-    for key in keys:
-        plt.plot(range(epochs), loss_history[key], label=key)
-        
-    plt.xlabel('Epochs')
-    plt.ylabel('Loss')
-    plt.legend()
-    plt.savefig(image_file_name)
-    plt.show()
-
-def save_loss_as_csv(loss_history, csv_file_name):
-    with open(csv_file_name, 'w') as csv_file:
-        csv_columns = list(loss_history.keys())
-        csv_row_count = len(loss_history[csv_columns[0]])
-        
-        
-        csv_writer = csv.DictWriter(csv_file, fieldnames=csv_columns, delimiter=',', lineterminator='\n')
-        csv_writer.writeheader()
-    
-        for row in range(csv_row_count):
-        
-            csv_row = {}
-        
-            for key in loss_history.keys():
-                csv_row[key] = loss_history[key][row]
-
-            csv_writer.writerow(csv_row)
-
-
-save_loss_as_csv(loss_history, "results/histories/history_{}.csv".format(epochs))
-save_loss_as_image(loss_history, "results/histories/history_{}.png".format(epochs))
-
-# save model weights
-torch.save(encoder.state_dict(), "results/weights/encoder_weights_epoch_{}".format(epochs))
-torch.save(decoder.state_dict(), "results/weights/decoder_weights_epoch_{}".format(epochs))
-
-
-"""
-Inference
-"""
-
-def create_ref_audio_window(waveform_window, file_name):
-
-    torchaudio.save("{}".format(file_name), waveform_window, audio_sample_rate)
-
-def create_voc_audio_window(waveform_window, file_name):
-
-    with torch.no_grad():
-        audio_features = vocos.feature_extractor(waveform_window.to(device))
-        waveform_window_voc = vocos.decode(audio_features)
-    
-    torchaudio.save("{}".format(file_name), waveform_window_voc.detach().cpu(), audio_sample_rate)
-
-def create_pred_audio_window(waveform_window, file_name):
-    
-    encoder.eval()
-    decoder.eval()
-    
-    with torch.no_grad():
-        
-        y_wave = waveform_window.to(device)
-        
-        batch_size = 1
-        
-        print("y_wave s ", y_wave.shape)
-        
-        y_mels = vocos.feature_extractor(y_wave)
-        
-        print("y_mels s ", y_mels.shape)
-        
-        # regroup mels
-        # from: batch_size, 1, audio_mel_filter_count, audio_mel_count_vocos
-        # to: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-        y_mels_regrouped = y_mels.reshape(1, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae)   
-        
-        print("y_mels_regrouped s ", y_mels_regrouped.shape)
-        
-        # permute tensor so that audio_mel_group_count can be combined with batch size
-        # from: batch_size,1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-        # to: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-        y_mels_regrouped = y_mels_regrouped.permute(0, 3, 1, 2, 4) 
-        
-        # reshape tensor to combine batch_size and audio_vae_mels_per_vocos_mels
-        # from: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-        # to: batch_size x audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-        y_mels_regrouped = y_mels_regrouped.reshape(-1, 1, audio_mel_filter_count, audio_mel_count_vae)
-        
-        # encode mels 
-        audio_encoder_out_mu, audio_encoder_out_std = encoder(y_mels_regrouped)
-    
-        mu = audio_encoder_out_mu
-        std = torch.nn.functional.softplus(audio_encoder_out_std) + 1e-6
-        decoder_input = encoder.reparameterize(mu, std)
-        
-        yhat_mels_regrouped = decoder(decoder_input)
-        
-        # convert the mel grouping back to original
-        # from: batch_size x audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-        # to: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-        yhat_mels = yhat_mels_regrouped.reshape(batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae) 
-        
-        # from: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae        
-        # to: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-        yhat_mels = yhat_mels.permute(0, 2, 3, 1, 4) 
-        
-        # from: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-        # to: batch_size, 1, audio_mel_filter_count, audio_mel_count_vocos
-        yhat_mels = yhat_mels.reshape(batch_size, audio_mel_filter_count, audio_mel_count_vocos) 
-        
-        yhat_wave = vocos.decode(yhat_mels.squeeze(1))
-        
-    torchaudio.save("{}".format(file_name), yhat_wave.detach().cpu(), audio_sample_rate)
-
-    encoder.train()
-    decoder.train()
-    
-test_waveform, _ = torchaudio.load("E:/Data/audio/Diane/48khz/4d69949b.wav")
-#test_waveform, _ = torchaudio.load("E:/Data/audio/Motion2Audio/stocos/Take3_RO_37-4-1_HQ_audio_crop_48khz.wav")
-test_waveform_sample_index = audio_sample_rate * 10
-test_waveform_window = test_waveform[:, test_waveform_sample_index:test_waveform_sample_index+audio_window_length_vocos]
-
-create_ref_audio_window(test_waveform_window, "results/audio/audio_window_orig.wav")
-create_voc_audio_window(test_waveform_window, "results/audio/audio_window_voc.wav")
-create_pred_audio_window(test_waveform_window, "results/audio/audio_window_pred_epoch_{}.wav".format(epochs))
-
-def create_ref_audio(waveform, file_name):
-
-    torchaudio.save("{}".format(file_name), waveform, audio_sample_rate)
-    
-    #print("waveform s ", waveform.shape)
-
-def create_voc_audio(waveform, file_name):
-    
-    waveform_length = waveform.shape[1]
-    audio_window_offset = audio_window_length_vocos // 2
-    audio_window_env = torch.hann_window(audio_window_length_vocos)
-    
-    audio_window_count = int(waveform_length - audio_window_length_vocos) // audio_window_offset
-    pred_audio_sequence = torch.zeros((waveform_length), dtype=torch.float32)
-    
-    #print("pred_audio_sequence s ", pred_audio_sequence.shape)
-    
-
-    for i in range(audio_window_count):
-        
-        window_start = i * audio_window_offset
-        window_end = window_start + audio_window_length_vocos
-        
-        target_audio = waveform[:, window_start:window_end]
-        
-        #print("i ", i, " target_audio s ", target_audio.shape)
-        
+weights_tag = "results/Diane_audio_vae_vocos_cnn_ld32_kld0.1/weights/{}_weights_epoch_400.pt"
+
+#audio_test_starts_sec = [[5, 50, 100, 140, 160], [5, 50, 100, 140, 160]]
+audio_test_starts_sec = [[5, 50, 100, 140, 160]]
+audio_test_duration_sec = 20
+perturbation_sizes = [0.0, 0.1, 0.2, 0.5, 1.0]
+
+
+def set_all_seeds(seed):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+set_all_seeds(42)
+
+
+# -------------------------------------------------------------------------------------------------
+# Vocoder (frozen, used only for mel extraction and mel -> waveform)
+# -------------------------------------------------------------------------------------------------
+
+vocos = Vocos.from_pretrained("kittn/vocos-mel-48khz-alpha1").to(device)
+vocos.eval()
+for p in vocos.parameters():
+    p.requires_grad = False
+
+# Only if the device lacks FFT kernels: keep the FFT-dependent submodules on the CPU.
+if fft_on_cpu:
+    vocos.feature_extractor.to('cpu')
+    vocos.head.to('cpu')
+
+
+def get_mels(wave):
+    # wave: (B, N) -> log-mels (B, n_mels, T) on the compute device
+    if fft_on_cpu:
+        m = vocos.feature_extractor(wave.cpu()).to(device)
+    else:
+        m = vocos.feature_extractor(wave.to(device))
+    if m.ndim == 4:
+        m = m[:, 0]
+    return m.contiguous() if safe_copies else m
+
+
+def vocos_decode(mel):
+    # mel (B,F,T) on the compute device -> waveform (B,N) on the compute device
+    # (Vocos is frozen, but gradients still flow through it back to the decoder)
+    if fft_on_cpu:
+        h = vocos.backbone(mel)
+        return vocos.head(h.cpu()).to(device)
+    return vocos.decode(mel)
+
+
+def find_vocos_hop():
+    # hop size in samples; read from the mel front end, otherwise estimated by probing
+    hop = getattr(getattr(vocos.feature_extractor, "mel_spec", None), "hop_length", None)
+    if hop is None:
+        n = 480000
         with torch.no_grad():
-            audio_features = vocos.feature_extractor(target_audio.to(device))
-            voc_audio = vocos.decode(audio_features).detach().cpu()
-
-        #print("voc_audio s ", voc_audio.shape)
-        #print("grain_env s ", grain_env.shape)
-
-        pred_audio_sequence[i*audio_window_offset:i*audio_window_offset + audio_window_length_vocos] += voc_audio[0] * audio_window_env
-
-    torchaudio.save("{}".format(file_name), torch.reshape(pred_audio_sequence, (1, -1)), audio_sample_rate)
-
-def create_pred_audio(waveform, file_name):
-    
-    encoder.eval()
-    decoder.eval()
-    
-    with torch.no_grad():
-        
-        batch_size = 1
-    
-        waveform_length = waveform.shape[1]
-        audio_window_offset = audio_window_length_vocos // 2
-        audio_window_env = torch.hann_window(audio_window_length_vocos)
-        
-        audio_window_count = int(waveform_length - audio_window_length_vocos) // audio_window_offset
-        pred_audio_sequence = torch.zeros((waveform_length), dtype=torch.float32)
-        
-        #print("pred_audio_sequence s ", pred_audio_sequence.shape)
-        
-        for i in range(audio_window_count):
-            
-            window_start = i * audio_window_offset
-            window_end = window_start + audio_window_length_vocos
-            
-            waveform_window = waveform[:, window_start:window_end]
-            
-            y_wave = waveform_window.to(device)
-            
-            y_mels = vocos.feature_extractor(y_wave)
-            
-            # regroup mels
-            # from: batch_size, 1, audio_mel_filter_count, audio_mel_count_vocos
-            # to: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-            y_mels_regrouped = y_mels.reshape(1, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae)   
-            
-            # permute tensor so that audio_mel_group_count can be combined with batch size
-            # from: batch_size,1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-            # to: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-            y_mels_regrouped = y_mels_regrouped.permute(0, 3, 1, 2, 4) 
-            
-            # reshape tensor to combine batch_size and audio_vae_mels_per_vocos_mels
-            # from: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-            # to: batch_size x audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-            y_mels_regrouped = y_mels_regrouped.reshape(-1, 1, audio_mel_filter_count, audio_mel_count_vae)
-            
-            # encode mels 
-            audio_encoder_out_mu, audio_encoder_out_std = encoder(y_mels_regrouped)
-        
-            mu = audio_encoder_out_mu
-            std = torch.nn.functional.softplus(audio_encoder_out_std) + 1e-6
-            decoder_input = encoder.reparameterize(mu, std)
-            
-            yhat_mels_regrouped = decoder(decoder_input)
-            
-            # convert the mel grouping back to original
-            # from: batch_size x audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-            # to: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae
-            yhat_mels = yhat_mels_regrouped.reshape(batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae) 
-            
-            # from: batch_size, audio_vae_mels_per_vocos_mels, 1, audio_mel_filter_count, audio_mel_count_vae        
-            # to: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-            yhat_mels = yhat_mels.permute(0, 2, 3, 1, 4) 
-            
-            # from: batch_size, 1, audio_mel_filter_count, audio_vae_mels_per_vocos_mels, audio_mel_count_vae
-            # to: batch_size, 1, audio_mel_filter_count, audio_mel_count_vocos
-            yhat_mels = yhat_mels.reshape(batch_size, audio_mel_filter_count, audio_mel_count_vocos) 
-            
-            yhat_wave = vocos.decode(yhat_mels.squeeze(1))
-            
-            yhat_wave = yhat_wave.detach().cpu()
-            
-            pred_audio_sequence[i*audio_window_offset:i*audio_window_offset + audio_window_length_vocos] += yhat_wave[0] * audio_window_env
-
-    torchaudio.save("{}".format(file_name), torch.reshape(pred_audio_sequence, (1, -1)), audio_sample_rate)
-
-    encoder.train()
-    decoder.train()
-
-def create_pred_audio2(waveform, file_name):
-    
-    encoder.eval()
-    decoder.eval()
-    
-    with torch.no_grad():
-        
-        batch_size = 1
-    
-        waveform_length = waveform.shape[1]
-        audio_window_offset = audio_window_length_vae // 2
-        audio_window_env = torch.hann_window(audio_window_length_vae)
-        
-        audio_window_count = int(waveform_length - audio_window_length_vocos) // audio_window_offset
-        pred_audio_sequence = torch.zeros((waveform_length), dtype=torch.float32)
-        
-        #print("pred_audio_sequence s ", pred_audio_sequence.shape)
-        
-        # covert first waveform of length audio_window_length vocos into mel spectra
-        
-        waveform_window = waveform[:, 0:audio_window_length_vocos]
-        y_wave_vocos = waveform_window.to(device)
-        yhat_mels_vocos = vocos.feature_extractor(y_wave_vocos)
-        
-        for i in range(audio_window_count):
-            
-            window_start = i * audio_window_offset
-            window_end = window_start + audio_window_length_vocos
-            waveform_window = waveform[:, window_start:window_end]
-            
-            y_wave_vocos = waveform_window.to(device)
-            
-            #print("y_wave_vocos s ", y_wave_vocos.shape)
-            
-            # get last mel spectra for vae to encode and decode
-            
-            y_mels_vocos = vocos.feature_extractor(y_wave_vocos)
-            
-            #print("y_mels_vocos s ", y_mels_vocos.shape)
-            
-            y_mels_vae = y_mels_vocos[:, :, -audio_mel_count_vae:]
-            
-            #print("y_mels_vae s ", y_mels_vae.shape)
-            
-            # encode mels 
-            audio_encoder_in = y_mels_vae.unsqueeze(1)
-            
-            #print("audio_encoder_in s ", audio_encoder_in.shape)
-            
-            audio_encoder_out_mu, audio_encoder_out_std = encoder(audio_encoder_in)
-            mu = audio_encoder_out_mu
-            std = torch.nn.functional.softplus(audio_encoder_out_std) + 1e-6
-            
-            # decode back into mels
-            audio_decoder_in = encoder.reparameterize(mu, std)
-            
-            #print("audio_decoder_in s ", audio_decoder_in.shape)
-            
-            audio_decoder_out = decoder(audio_decoder_in)
-            
-            #print("audio_decoder_out s ", audio_decoder_out.shape)
-            
-            yhat_mels_vae = audio_decoder_out.squeeze(1)
-            
-            # pop first mels from yhat_mels_vocos and append new yhat_mels_vae
-            
-            #print("yhat_mels_vae s ", yhat_mels_vae.shape)
-            #print("yhat_mels_vocos[:, :, audio_mel_count_vae:] s ", yhat_mels_vocos[:, :, audio_mel_count_vae:].shape)
-            
-            yhat_mels_vocos = torch.cat([yhat_mels_vocos[:, :, audio_mel_count_vae:], yhat_mels_vae], dim=2)
-            
-            #print("yhat_mels_vocos s ", yhat_mels_vocos.shape)
-
-            # convert yhat_mels_vocos into waveform
-            yhat_wave_vocos = vocos.decode(yhat_mels_vocos.squeeze(1))
-            
-            # take only last section of length audio_window_length_vae of the waveform
-            yhat_wave_vae = yhat_wave_vocos[:, -audio_window_length_vae:]
-            
-            yhat_wave_vae = yhat_wave_vae.detach().cpu()
-            
-            pred_audio_sequence[i*audio_window_offset:i*audio_window_offset + audio_window_length_vae] += yhat_wave_vae[0] * audio_window_env
-
-    torchaudio.save("{}".format(file_name), torch.reshape(pred_audio_sequence, (1, -1)), audio_sample_rate)
-
-    encoder.train()
-    decoder.train()
-
-#test_waveform, _ = torchaudio.load("E:/Data/audio/Motion2Audio/stocos/Take1__double_Bind_HQ_audio_crop_48khz.wav")
-#test_waveform, _ = torchaudio.load("E:/Data/audio/Motion2Audio/stocos/Take1__double_Bind_HQ_audio_crop_48khz.wav")
-#test_waveform, _ = torchaudio.load("E:/Data/audio/Motion2Audio/stocos/Take2_Hibr_II_HQ_audio_crop_48khz.wav")
-#test_waveform, _ = torchaudio.load("E:/Data/audio/Motion2Audio/stocos/Take3_RO_37-4-1_HQ_audio_crop_48khz.wav")
-
-test_waveform, _ = torchaudio.load("E:/Data/audio/Diane/48khz/4d69949b.wav")
-#test_waveform, _ = torchaudio.load("E:/Data/audio/Motion2Audio/stocos/Take3_RO_37-4-1_HQ_audio_crop_48khz.wav")
-
-test_start_times_sec = [ 20, 120, 240 ]
-test_duration_sec = 20
-
-for test_start_time_sec in test_start_times_sec:
-    start_time_frames = test_start_time_sec * audio_sample_rate
-    end_time_frames = start_time_frames + test_duration_sec * audio_sample_rate
-
-    create_ref_audio(test_waveform[:, start_time_frames:end_time_frames], "results/audio/audio_ref_{}-{}.wav".format(test_start_time_sec, (test_start_time_sec + test_duration_sec)))
-    create_voc_audio(test_waveform[:, start_time_frames:end_time_frames], "results/audio/audio_voc_{}-{}.wav".format(test_start_time_sec, (test_start_time_sec + test_duration_sec)))
-    create_pred_audio(test_waveform[:, start_time_frames:end_time_frames], "results/audio/audio_pred_{}-{}_epoch_{}_.wav".format(test_start_time_sec, (test_start_time_sec + test_duration_sec), epochs))
-    create_pred_audio2(test_waveform[:, start_time_frames:end_time_frames], "results/audio/audio_pred_{}-{}_epoch_{}_2.wav".format(test_start_time_sec, (test_start_time_sec + test_duration_sec), epochs))
+            t = get_mels(torch.rand(1, n, device=device)).shape[-1]
+        hop = int(round(n / (t - 1)))
+    return int(hop)
 
 
-def encode_audio(waveform):
-    
-    encoder.eval()
-    
-    with torch.no_grad():
+# ---- derive the window lengths from the user-specified mel counts ----------------------------------
 
-        waveform = waveform.to(device)
- 
-        y_mels = vocos.feature_extractor(waveform.to(device))
-        mel_count = y_mels.shape[-1]
-        mel_count = (mel_count // audio_mel_count_vae) * audio_mel_count_vae
-        y_mels = y_mels[:, :, -mel_count:]
-        y_mels = y_mels.reshape((1, audio_mel_filter_count, -1, audio_mel_count_vae))
-        y_mels = y_mels.permute((2, 0, 1, 3))
+audio_hop = find_vocos_hop()
 
-        latent_vectors = []
-        
-        for i in range(mel_count // audio_mel_count_vae):
-            
-            #print("i ", i)
-            
-            audio_encoder_in = y_mels[i, ...].unsqueeze(0)
-            
-            #print("audio_encoder_in s ", audio_encoder_in.shape)
-            
-            audio_encoder_out_mu, audio_encoder_out_std = encoder(audio_encoder_in)
-            mu = audio_encoder_out_mu
-            std = torch.nn.functional.softplus(audio_encoder_out_std) + 1e-6
-            audio_encoder_out = encoder.reparameterize(mu, std)
-            
-            #print("audio_encoder_out s ", audio_encoder_out.shape)
+assert audio_mel_count_vocos % audio_mel_count_vae == 0, \
+    "audio_mel_count_vocos must be an integer multiple of audio_mel_count_vae"
+assert audio_mel_count_vae % time_downsample == 0, \
+    "audio_mel_count_vae must be divisible by time_downsample"
 
-            latent_vector = audio_encoder_out.detach().cpu().numpy()
-        
-            latent_vectors.append(latent_vector)
-            
-    encoder.train()
-    
-    return latent_vectors
-  
-def decode_audio_encodings(encodings, file_name):
-    
-    decoder.eval()
-    
-    with torch.no_grad():
-        
-        encoding_count = len(encodings)
-        
-        yhat_mels_all = []
-        
-        for i in range(encoding_count):
-            
-            encoding = torch.Tensor(encodings[i]).to(device)
-            yhat_mels = decoder(encoding)
-            
-            #print("yhat_mels s ", yhat_mels.shape)
-            
-            yhat_mels = yhat_mels.reshape(audio_mel_filter_count, audio_mel_count_vae).detach()
-            
-            #print("yhat_mels 2 s ", yhat_mels.shape)
-            
-            yhat_mels_all.append(yhat_mels)
-            
-        yhat_mels_all = torch.cat(yhat_mels_all, dim=1).unsqueeze(0)
-        
-        #print("yhat_mels_all s ", yhat_mels_all.shape)
-         
-        yhat_audio = vocos.decode(yhat_mels_all).detach().cpu()
-        
-        #print("yhat_audio s ", yhat_audio.shape)
+# Vocos uses centered STFT frames: n_frames = n_samples // hop + 1  ->  n_samples = (n_frames - 1) * hop
+audio_window_length_vocos = (audio_mel_count_vocos - 1) * audio_hop
+audio_window_length_vae = (audio_mel_count_vae - 1) * audio_hop
 
-    
-    torchaudio.save("{}".format(file_name), torch.reshape(yhat_audio, (1, -1)), audio_sample_rate)
+# verify the derivation against the real feature extractor and vocoder
+with torch.no_grad():
+    _m = get_mels(torch.rand(1, audio_window_length_vocos, device=device))
+    audio_mel_filter_count = _m.shape[1]
+    assert _m.shape[2] == audio_mel_count_vocos, \
+        f"Vocos window gives {_m.shape[2]} mel frames, expected {audio_mel_count_vocos}"
+    assert vocos_decode(_m).shape[-1] == audio_window_length_vocos, "Vocos decode length mismatch"
+    _mv = get_mels(torch.rand(1, audio_window_length_vae, device=device))
+    assert _mv.shape[2] == audio_mel_count_vae, \
+        f"VAE window gives {_mv.shape[2]} mel frames, expected {audio_mel_count_vae}"
 
-    
-    decoder.train()
-    
+audio_vae_mels_per_vocos_mels = audio_mel_count_vocos // audio_mel_count_vae     # groups per window
+latent_steps_per_group = audio_mel_count_vae // time_downsample                  # latent steps per group
 
-# reconstruct original waveform
-
-test_start_time_sec = 20
-test_duration_sec = 20
-start_time_frames = test_start_time_sec * audio_sample_rate
-end_time_frames = start_time_frames + test_duration_sec * audio_sample_rate
-    
-latent_vectors = encode_audio(test_waveform[:, start_time_frames:end_time_frames])
-decode_audio_encodings(latent_vectors, "results/audio/rec_audio_epochs_{}_audio_{}-{}.wav".format(epochs, test_start_time_sec, test_duration_sec))
+print(f"hop {audio_hop} samples | mel bins {audio_mel_filter_count}")
+print(f"vocos: {audio_mel_count_vocos} mel frames -> {audio_window_length_vocos} samples "
+      f"({audio_window_length_vocos / audio_sample_rate:.3f} s)")
+print(f"vae:   {audio_mel_count_vae} mel frames -> {audio_window_length_vae} samples "
+      f"({audio_window_length_vae / audio_sample_rate * 1000:.1f} ms)")
+print(f"groups per vocos window {audio_vae_mels_per_vocos_mels} | latent steps per group {latent_steps_per_group}")
 
 
-# random walk
-# somewhat broken, needs fixing
+# -------------------------------------------------------------------------------------------------
+# Grouping helpers (the encoder sees groups of audio_mel_count_vae mel frames, independently)
+# -------------------------------------------------------------------------------------------------
 
-test_start_time_sec = 20
-test_duration_sec = 20
-
-start_time_frames = test_start_time_sec * audio_sample_rate
-end_time_frames = start_time_frames + test_duration_sec * audio_sample_rate
-
-audio_window_offset = audio_window_length_vae // 2
-
-latent_vectors = encode_audio(test_waveform[:, start_time_frames:start_time_frames + audio_window_length_vocos + audio_window_offset])
-latent_vectors = latent_vectors[:1]
-
-audio_window_count = int(test_duration_sec * audio_sample_rate - audio_window_length_vae) // audio_window_offset - 1
+def group_mels(mels):
+    # (B, n_mels, T) -> (B*G, 1, n_mels, audio_mel_count_vae)
+    B, n_mels, T = mels.shape
+    assert T % audio_mel_count_vae == 0, "mel frame count must be a multiple of audio_mel_count_vae"
+    G = T // audio_mel_count_vae
+    return mels.reshape(B, n_mels, G, audio_mel_count_vae).permute(0, 2, 1, 3).reshape(B * G, 1, n_mels, audio_mel_count_vae)
 
 
-for window_index in range(audio_window_count):
-    random_step = np.random.random((latent_dim)).astype(np.float32) * 0.1
-    latent_vectors.append(latent_vectors[window_index] + random_step)
-
-decode_audio_encodings(latent_vectors, "results/audio/randwalk_audio_epochs_{}_audio_{}-{}.wav".format(epochs, test_start_time_sec, test_duration_sec))
-
-
-# sequence offset following
-
-test_start_time_sec = 20
-test_duration_sec = 20
-
-start_time_frames = test_start_time_sec * audio_sample_rate
-end_time_frames = start_time_frames + test_duration_sec * audio_sample_rate
-
-latent_vectors = encode_audio(test_waveform[:, start_time_frames:end_time_frames])
-
-offset_encodings = []
-
-for index in range(len(latent_vectors)):
-    sin_value = np.sin(index / (len(latent_vectors) - 1) * np.pi * 4.0)
-    offset = np.ones(shape=(latent_dim), dtype=np.float32) * sin_value * 1.0
-    offset_encoding = latent_vectors[index] + offset
-    offset_encodings.append(offset_encoding)
-    
-decode_audio_encodings(offset_encodings, "results/audio/offset_audio_epochs_{}_audio_{}-{}.wav".format(epochs, test_start_time_sec, test_duration_sec))
+def ungroup_mels(x, B):
+    BG, n_mels, Tg = x.shape
+    G = BG // B
+    return x.reshape(B, G, n_mels, Tg).permute(0, 2, 1, 3).reshape(B, n_mels, G * Tg)
 
 
-# interpolate two original sequences
-
-test1_start_time_sec = 20
-test2_start_time_sec = 60
-test_duration_sec = 20
-
-start1_time_frames = test1_start_time_sec * audio_sample_rate
-end1_time_frames = start1_time_frames + test_duration_sec * audio_sample_rate
-
-start2_time_frames = test2_start_time_sec * audio_sample_rate
-end2_time_frames = start2_time_frames + test_duration_sec * audio_sample_rate
-
-latent_vectors_1 = encode_audio(test_waveform[:, start1_time_frames:end1_time_frames])
-latent_vectors_2 = encode_audio(test_waveform[:, start2_time_frames:end2_time_frames])
+def group_latents(z):
+    B, Cz, Tz = z.shape
+    assert Tz % latent_steps_per_group == 0, "latent step count must be a multiple of latent_steps_per_group"
+    G = Tz // latent_steps_per_group
+    return z.reshape(B, Cz, G, latent_steps_per_group).permute(0, 2, 1, 3).reshape(B * G, Cz, latent_steps_per_group)
 
 
-mix_encodings = []
-
-for index in range(len(latent_vectors_1)):
-    mix_factor = index / (len(latent_vectors_1) - 1)
-    mix_encoding = latent_vectors_1[index] * (1.0 - mix_factor) + latent_vectors_2[index] * mix_factor
-    mix_encodings.append(mix_encoding)
-
-decode_audio_encodings(mix_encodings, "results/audio/mix_audio_epochs_{}_audio1_{}-{}_audio2_{}-{}.wav".format(epochs, test1_start_time_sec, test1_start_time_sec + test_duration_sec, test2_start_time_sec, test2_start_time_sec + test_duration_sec))
+def ungroup_latents(z, B):
+    BG, Cz, Tzg = z.shape
+    G = BG // B
+    return z.reshape(B, G, Cz, Tzg).permute(0, 2, 1, 3).reshape(B, Cz, G * Tzg)
 
 
+# -------------------------------------------------------------------------------------------------
+# Data
+# -------------------------------------------------------------------------------------------------
 
+def load_mono(path):
+    w, sr = torchaudio.load(path)
+    if sr != audio_sample_rate:
+        w = torchaudio.functional.resample(w, sr, audio_sample_rate)
+    return w[0].contiguous()
 
-# latent space visualisation
-
-"""
-Create Dataset
-"""
-
-
-"""
-Load Data - Audio
-"""
 
 audio_all_data = []
+for f, r in zip(audio_data_files, audio_valid_ranges):
+    w = load_mono(audio_data_path + f)
+    if r[0] >= 0 and r[1] > 0:
+        w = w[int(r[0] * audio_sample_rate):int(r[1] * audio_sample_rate)].contiguous()
+    audio_all_data.append(w)
+    print(f, "duration [s]:", w.shape[0] / audio_sample_rate)
 
 
-for audio_data_file in audio_files:   
-    
-    audio_data, _ = torchaudio.load(audio_file_path + audio_data_file)
-    
-    print("audio_data 2 s ", audio_data.shape)
-    
-    audio_all_data.append(audio_data)
+class ExcerptDataset(Dataset):
+    def __init__(self, waves, regions, length, n_items, fixed, gain_db=0.0, seed=0):
+        self.waves, self.regions, self.length, self.n_items = waves, regions, length, n_items
+        self.fixed, self.gain_db = fixed, gain_db
+        usable = np.array([max(0, e - s - length) for s, e in regions], dtype=np.float64)
+        assert usable.sum() > 0, "region too short for the requested window"
+        self.probs = usable / usable.sum()
+        if fixed:
+            rng = np.random.RandomState(seed)
+            self.items = [self._draw(rng) for _ in range(n_items)]
 
-audio_dataset = []
+    def _draw(self, rng):
+        fi = int(rng.choice(len(self.waves), p=self.probs))
+        s, e = self.regions[fi]
+        return fi, int(rng.randint(s, e - self.length + 1))
+
+    def __len__(self):
+        return self.n_items
+
+    def __getitem__(self, idx):
+        fi, st = self.items[idx] if self.fixed else self._draw(np.random)
+        x = self.waves[fi][st:st + self.length].clone()
+        if self.gain_db > 0:
+            x = x * 10 ** (random.uniform(-self.gain_db, self.gain_db) / 20)
+        return x
 
 
-audio_waveform_start_offset = audio_window_length_vocos - audio_window_length_vae
+train_regions = [(0, int(w.shape[0] * (1 - test_fraction))) for w in audio_all_data]
+test_regions = [(int(w.shape[0] * (1 - test_fraction)), w.shape[0]) for w in audio_all_data]
+train_dataset = ExcerptDataset(audio_all_data, train_regions, audio_window_length_vocos, excerpts_per_epoch, False, gain_aug_db)
+test_dataset = ExcerptDataset(audio_all_data, test_regions, audio_window_length_vocos, test_excerpt_count, True, 0.0, seed=1)
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False, drop_last=True)
+test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, drop_last=False)
 
 
-for sI in range(len(audio_all_data)):
-    
-    with torch.no_grad():
-        
-        mocap_data = mocap_all_data[sI]["motion"]["rot_local"].reshape(-1, mocap_pose_dim)
-        audio_data = audio_all_data[sI][0]
-    
-        print(sI)
-        print("mocap_data s ", mocap_data.shape)
-        print("audio_data s ", audio_data.shape)
-        
-        mocap_frame_count = mocap_data.shape[0]
+# -------------------------------------------------------------------------------------------------
+# Models
+# -------------------------------------------------------------------------------------------------
 
-        for mfI in range(mocap_frame_start_offset, mocap_frame_count - motion_vae_mocap_length * 3, mocap_frame_incr):
-            
-            print("mfI ", mfI, " out of ", (mocap_frame_count - motion_vae_mocap_length))
-            
-            # mocap sequence part
-            
-            # get mocap sequence
-            mocap_excerpt_start = mfI
-            mocap_excerpt_end = mfI + motion_vae_mocap_length
-            
-            #print("mocap_excerpt_start ", mocap_excerpt_start)
-            #print("mocap_excerpt_end ", mocap_excerpt_end)
-            
-            mocap_excerpt = mocap_data[mocap_excerpt_start:mocap_excerpt_end, :]
-            mocap_excerpt = torch.from_numpy(mocap_excerpt).unsqueeze(0).to(torch.float32).to(device)
-            
-            #print("mfI ", mfI, " mocap_excerpt s ", mocap_excerpt.shape)
-            
-            # normalise mocap excerpt
-            mocap_excerpt_norm = (mocap_excerpt - mocap_mean) / (mocap_std + 1e-8) 
-            
-            mocap_dataset.append(mocap_excerpt_norm.cpu())
-            
-            # audio sequence part
-            asI = mfI * audio_waveform_length_per_mocap_frame
-            audio_waveform_start = asI - audio_waveform_start_offset
-            audio_waveform_end = audio_waveform_start + audio_vocos_waveform_length
-            
-            #print("audio_waveform_start ", audio_waveform_start)
-            #print("audio_waveform_end ", audio_waveform_end)
-            
-            audio_waveform_excerpt = audio_data[audio_waveform_start:audio_waveform_end].unsqueeze(0).to(device)
-            
-            #print("mfI ", mfI, " audio_waveform_excerpt s ", audio_waveform_excerpt.shape)
-            
-            audio_mels_excerpt = vocos.feature_extractor(audio_waveform_excerpt)
-            
-            #print("mfI ", mfI, " audio_mels_excerpt s ", audio_mels_excerpt.shape)
-            
-            # normalise audio mels excerpt
-            audio_mels_excerpt_norm = (audio_mels_excerpt - audio_mean) / (audio_std + 1e-8)
-            
-            audio_dataset.append(audio_mels_excerpt_norm.cpu())
+def gn(ch):
+    return nn.GroupNorm(8, ch)
 
-mocap_dataset = torch.cat(mocap_dataset, dim=0)
-audio_dataset = torch.cat(audio_dataset, dim=0)
 
-print("mocap_dataset s ", mocap_dataset.shape)
-print("audio_dataset s ", audio_dataset.shape)
+class ResBlock2d(nn.Module):
+    def __init__(self, ch):
+        super().__init__()
+        self.net = nn.Sequential(gn(ch), nn.SiLU(), nn.Conv2d(ch, ch, 3, padding=1),
+                                 gn(ch), nn.SiLU(), nn.Conv2d(ch, ch, 3, padding=1))
+    def forward(self, x):
+        return x + self.net(x)
+
+
+class Encoder(nn.Module):
+    def __init__(self, latent_channels, mel_filter_count, channels, strides, width):
+        super().__init__()
+        self.stem = nn.Conv2d(1, channels[0], 3, padding=1)
+        layers, c_in = [], channels[0]
+        for c_out, s in zip(channels, strides):
+            layers += [ResBlock2d(c_in), gn(c_in), nn.SiLU(), nn.Conv2d(c_in, c_out, 3, stride=s, padding=1)]
+            c_in = c_out
+        self.down = nn.Sequential(*layers)
+        f_red = int(np.prod([s[0] for s in strides]))
+        self.flat_ch = channels[-1] * (mel_filter_count // f_red)
+        self.head = nn.Sequential(nn.Conv1d(self.flat_ch, width, 3, padding=1), nn.GroupNorm(8, width), nn.SiLU(),
+                                  nn.Conv1d(width, width, 3, padding=1), nn.GroupNorm(8, width), nn.SiLU(),
+                                  nn.Conv1d(width, 2 * latent_channels, 3, padding=1))
+    def forward(self, x):                      # x: (B,1,F,T)
+        h = self.down(self.stem(x))            # (B,C,F',T')
+        h = h.flatten(1, 2)                    # (B,C*F',T')
+        mu, raw = self.head(h).chunk(2, dim=1)
+        std = F.softplus(raw) + 1e-4
+        return mu, std
+    @staticmethod
+    def reparameterize(mu, std):
+        return mu + std * torch.randn_like(std)
+
+
+# ---- causal building blocks for the streaming decoder -------------------------------------------
+
+class FrameGroupNorm(nn.Module):
+    """GroupNorm computed independently for every time step (statistics over channel group and frequency only),
+    so the output at time t never depends on other time steps: required for causal streaming."""
+    def __init__(self, groups, ch):
+        super().__init__()
+        self.gn = nn.GroupNorm(groups, ch)
+    def forward(self, x):
+        if x.ndim == 3:                                        # (B,C,T)
+            B, C, T = x.shape
+            y = self.gn(x.permute(0, 2, 1).reshape(B * T, C, 1))
+            return y.reshape(B, T, C).permute(0, 2, 1)
+        B, C, Fq, T = x.shape                                  # (B,C,F,T)
+        y = self.gn(x.permute(0, 3, 1, 2).reshape(B * T, C, Fq))
+        return y.reshape(B, T, C, Fq).permute(0, 2, 3, 1)
+
+
+def fgn(ch):
+    return FrameGroupNorm(8, ch)
+
+
+class CausalConv1d(nn.Module):
+    """Conv1d over time that only looks at the past. streaming=False: zero initial state (offline / training).
+    streaming=True: the last k-1 input frames are cached between calls (chunk-wise inference)."""
+    def __init__(self, c_in, c_out, k=3):
+        super().__init__()
+        self.k = k
+        self.conv = nn.Conv1d(c_in, c_out, k)
+        self.streaming = False
+        self.cache = None
+    def forward(self, x):                                      # (B,C,T)
+        if self.streaming:
+            if self.cache is None or self.cache.shape[0] != x.shape[0]:
+                self.cache = x.new_zeros(x.shape[0], x.shape[1], self.k - 1)
+            x = torch.cat([self.cache, x], dim=-1)
+            self.cache = x[..., -(self.k - 1):].detach().clone()
+        else:
+            x = F.pad(x, (self.k - 1, 0))
+        return self.conv(x)
+
+
+class CausalConv2d(nn.Module):
+    """Conv2d with symmetric padding over frequency and causal (past-only) padding over time, optional cache."""
+    def __init__(self, c_in, c_out, k_f=3, k_t=3):
+        super().__init__()
+        self.k_f, self.k_t = k_f, k_t
+        self.conv = nn.Conv2d(c_in, c_out, (k_f, k_t))
+        self.streaming = False
+        self.cache = None
+    def forward(self, x):                                      # (B,C,F,T)
+        if self.streaming:
+            if self.cache is None or self.cache.shape[0] != x.shape[0]:
+                self.cache = x.new_zeros(x.shape[0], x.shape[1], x.shape[2], self.k_t - 1)
+            x = torch.cat([self.cache, x], dim=-1)
+            self.cache = x[..., -(self.k_t - 1):].detach().clone()
+        else:
+            x = F.pad(x, (self.k_t - 1, 0))
+        x = F.pad(x, (0, 0, self.k_f // 2, self.k_f // 2))     # frequency padding
+        return self.conv(x)
+
+
+class CausalResBlock2d(nn.Module):
+    def __init__(self, ch):
+        super().__init__()
+        self.net = nn.Sequential(fgn(ch), nn.SiLU(), CausalConv2d(ch, ch),
+                                 fgn(ch), nn.SiLU(), CausalConv2d(ch, ch))
+    def forward(self, x):
+        return x + self.net(x)
+
+
+class Decoder(nn.Module):                                      # causal, streaming-capable
+    def __init__(self, latent_channels, mel_filter_count, channels, strides, width):
+        super().__init__()
+        rc, rs = channels[::-1], strides[::-1]
+        f_red = int(np.prod([s[0] for s in strides]))
+        self.c0, self.f0 = rc[0], mel_filter_count // f_red
+        self.inp = nn.Sequential(CausalConv1d(latent_channels, width), fgn(width), nn.SiLU(),
+                                 CausalConv1d(width, width), fgn(width), nn.SiLU(),
+                                 CausalConv1d(width, self.c0 * self.f0))
+        layers = []
+        for i, s in enumerate(rs):
+            c_in = rc[i]
+            c_out = rc[i + 1] if i + 1 < len(rc) else rc[-1]
+            layers += [CausalResBlock2d(c_in), fgn(c_in), nn.SiLU(), nn.Upsample(scale_factor=s, mode="nearest"),
+                       CausalConv2d(c_in, c_out)]
+        self.up = nn.Sequential(*layers)
+        self.out = nn.Sequential(fgn(rc[-1]), nn.SiLU(), CausalConv2d(rc[-1], 1))
+    def forward(self, z):                      # z: (B,Cz,T')
+        h = self.inp(z)
+        h = h.reshape(h.shape[0], self.c0, self.f0, h.shape[-1])
+        return self.out(self.up(h))            # (B,1,F,T)
+    def _stateful(self):
+        return [m for m in self.modules() if isinstance(m, (CausalConv1d, CausalConv2d))]
+    def set_streaming(self, flag):             # switch between offline (zero state) and cached-state mode
+        for m in self._stateful():
+            m.streaming = flag
+            m.cache = None
+    def reset_state(self):                     # clear all caches (start of a new stream)
+        for m in self._stateful():
+            m.cache = None
+
+
+encoder = Encoder(latent_channels, audio_mel_filter_count, conv_channel_counts, conv_strides, bottleneck_width).to(device)
+decoder = Decoder(latent_channels, audio_mel_filter_count, conv_channel_counts, conv_strides, bottleneck_width).to(device)
+
+
+with torch.no_grad():
+    _x = group_mels(get_mels(next(iter(train_loader)).to(device)).clamp(min=mel_floor))
+    _B = _x.shape[0] // audio_vae_mels_per_vocos_mels
+    _mu, _std = encoder(_x)
+    _y = decoder(ungroup_latents(_mu, _B))
+    print("mel", tuple(_x.shape), "latent", tuple(_mu.shape), "decoded", tuple(_y.shape))
+    assert _mu.shape[-1] == latent_steps_per_group, "unexpected latent steps per group"
+    assert _y.shape == (_B, 1, audio_mel_filter_count, audio_mel_count_vocos), "unexpected decoder output shape"
+print("params enc/dec:", [sum(p.numel() for p in m.parameters()) for m in (encoder, decoder)])
+
+
+@torch.no_grad()
+def check_decoder(steps=64, t0=20, chunk_sizes=(1, 2, 7), tol=1e-2):
+    # verifies (1) chunk-wise streaming with cached state == offline decoding, (2) the decoder is causal
+    decoder.eval()
+    z = torch.randn(1, latent_channels, steps, device=device)
+    decoder.set_streaming(False)
+    full = decoder(z)
+    scale = full.abs().max().item()
+    for cs in chunk_sizes:
+        decoder.set_streaming(True)
+        try:
+            outs = [decoder(z[..., i:i + cs]) for i in range(0, steps, cs)]
+        finally:
+            decoder.set_streaming(False)
+        err = (full - torch.cat(outs, dim=-1)).abs().max().item() / scale
+        print(f"decoder streaming check, chunk of {cs} latent step(s): max relative error {err:.2e}")
+        assert err < tol, "streaming output differs from offline output"
+    z2 = z.clone()
+    z2[..., t0] += 1.0
+    diff = (decoder(z2) - full).abs().amax(dim=(0, 1, 2))
+    changed = (diff > 1e-6 * scale).nonzero().flatten()
+    assert changed.min().item() >= t0 * time_downsample, "decoder output depends on future latent steps"
+    print(f"decoder causality check: latent step {t0} influences output frames "
+          f"{changed.min().item()}..{changed.max().item()} "
+          f"(past context of {changed.max().item() - t0 * time_downsample + 1} frames "
+          f"= {(changed.max().item() - t0 * time_downsample + 1) * audio_hop / audio_sample_rate * 1000:.0f} ms)")
+
+
+check_decoder()
+
+
+if load_weights:
+    encoder.load_state_dict(torch.load(weights_tag.format("encoder"), map_location=device))
+    decoder.load_state_dict(torch.load(weights_tag.format("decoder"), map_location=device))
+
+
+# -------------------------------------------------------------------------------------------------
+# Losses
+# -------------------------------------------------------------------------------------------------
+
+loss_device = 'cpu' if fft_on_cpu else device
+
+_stft_loss_module = auraloss.freq.MultiResolutionSTFTLoss(
+    fft_sizes=[1024, 2048, 8192], hop_sizes=[256, 512, 2048], win_lengths=[1024, 2048, 8192],
+    scale="mel", n_bins=mr_stft_n_bins, sample_rate=audio_sample_rate,
+    perceptual_weighting=mr_stft_perceptual).to(loss_device)
+
+_hann_cache, _edge_cache = {}, {}
+
+def hann(n):
+    if n not in _hann_cache:
+        _hann_cache[n] = torch.hann_window(n).to(loss_device)
+    return _hann_cache[n]
+
+def band_edges(n_bins, n_bands):
+    k = (n_bins, n_bands)
+    if k not in _edge_cache:
+        e = np.unique(np.round(np.geomspace(1, n_bins, n_bands + 1)).astype(int))
+        _edge_cache[k] = e if len(e) > 1 else np.array([1, n_bins])
+    return _edge_cache[k]
+
+class SpecMags:
+    """STFT magnitudes of target and reconstruction, cached per FFT size."""
+    def __init__(self, y, yhat):
+        self.B = y.shape[0]
+        self.x = torch.cat([y, yhat], dim=0)
+        self._mags = {}
+    def get(self, n_fft):
+        if n_fft not in self._mags:
+            S = torch.stft(self.x, n_fft, hop_length=n_fft // 4, win_length=n_fft, window=hann(n_fft),
+                           center=True, return_complex=True)
+            mag = torch.sqrt(torch.view_as_real(S).pow(2).sum(-1) + 1e-9)
+            self._mags[n_fft] = (mag[:self.B], mag[self.B:])
+        return self._mags[n_fft]
+
+def loss_lin_mr(sm):
+    total = 0.0
+    for i in range(lin_mr_n_res):
+        my, mh = sm.get(lin_mr_min_fft * 2 ** i)
+        if lin_mr_n_bands > 0:
+            my = F.adaptive_avg_pool1d(my.permute(0, 2, 1), lin_mr_n_bands)
+            mh = F.adaptive_avg_pool1d(mh.permute(0, 2, 1), lin_mr_n_bands)
+        total = total + (torch.log(mh + 1e-5) - torch.log(my + 1e-5)).abs().mean()
+    return total / lin_mr_n_res
+
+def loss_flatness(sm):
+    my, mh = sm.get(flat_n_fft)
+    edges = band_edges(my.shape[1], flat_n_bands)
+    def flat_db(m):
+        p = m.pow(2) + 1e-8
+        out = []
+        for a, b in zip(edges[:-1], edges[1:]):
+            if b <= a:
+                continue
+            band = p[:, a:b, :]
+            out.append((torch.log(band).mean(1) - torch.log(band.mean(1))) * 4.342944819)  # 10 / ln(10)
+        return torch.stack(out, dim=1)
+    return (flat_db(mh) - flat_db(my)).abs().mean() / flat_db_div
+
+def recon_losses(y, y_mels, yhat, yhat_mels):
+    """Same four losses and definitions as the live trainer: vae_mel, mr_stft, lin_mr, flatness."""
+    mel_l = F.l1_loss(yhat_mels, y_mels)
+    y_l, yhat_l = y.to(loss_device), yhat.to(loss_device)
+    stft_l = _stft_loss_module(yhat_l.unsqueeze(1), y_l.unsqueeze(1))
+    sm = SpecMags(y_l, yhat_l)
+    lin_l, flat_l = loss_lin_mr(sm), loss_flatness(sm)
+    return mel_l, stft_l.to(device), lin_l.to(device), flat_l.to(device)
+
+def weighted_rec(mel_l, stft_l, lin_l, flat_l):
+    return rec_loss_scale * (w_mel * mel_l + w_stft * stft_l + w_lin * lin_l + w_flat * flat_l)
+
+
+def kl_loss(mu, std):
+    return -0.5 * torch.mean(1 + 2 * torch.log(std) - mu.pow(2) - std.pow(2))
+
+
+def calc_ae_beta_values():
+    vals = []
+    for e in range(epochs):
+        c = e % ae_beta_cycle_duration
+        if c < ae_beta_min_const_duration:
+            vals.append(ae_min_beta)
+        elif c > ae_beta_cycle_duration - ae_beta_max_const_duration:
+            vals.append(ae_max_beta)
+        else:
+            t = (c - ae_beta_min_const_duration) / (ae_beta_cycle_duration - ae_beta_min_const_duration - ae_beta_max_const_duration)
+            vals.append(ae_min_beta + (ae_max_beta - ae_min_beta) * t)
+    return vals
+ae_beta_values = calc_ae_beta_values()
+
+
+# -------------------------------------------------------------------------------------------------
+# Optimiser
+# -------------------------------------------------------------------------------------------------
+
+ae_params = list(encoder.parameters()) + list(decoder.parameters())
+opt = torch.optim.AdamW(ae_params, lr=lr_gen, betas=(0.8, 0.99), weight_decay=1e-4)
+cos_fn = lambda e: lr_final_factor + (1 - lr_final_factor) * 0.5 * (1 + math.cos(math.pi * e / epochs))
+sched = torch.optim.lr_scheduler.LambdaLR(opt, cos_fn)
+
+
+# -------------------------------------------------------------------------------------------------
+# Train / test steps
+# -------------------------------------------------------------------------------------------------
+
+def forward_vae(y, sample):
+    B = y.shape[0]
+    y_mels = get_mels(y).clamp(min=mel_floor)                                   # (B,F,256): full vocos window
+    mu, std = encoder(group_mels(y_mels))                                       # groups of 8 frames, (B*G,Cz,2)
+    z = Encoder.reparameterize(mu, std) if sample else mu
+    yhat_mels = decoder(ungroup_latents(z, B))[:, 0]                            # causal decoder over whole timeline
+    yhat = vocos_decode(yhat_mels)                                              # frozen Vocos
+    return y_mels, yhat_mels, yhat, mu, std
+
+
+def train_step(y, beta):
+    y_mels, yhat_mels, yhat, mu, std = forward_vae(y, sample=True)
+    mel_l, stft_l, lin_l, flat_l = recon_losses(y, y_mels, yhat, yhat_mels)
+    kl_l = kl_loss(mu, std)
+    total = weighted_rec(mel_l, stft_l, lin_l, flat_l) + beta * kl_l
+
+    opt.zero_grad()
+    total.backward()
+    torch.nn.utils.clip_grad_norm_(ae_params, grad_clip)
+    opt.step()
+    return [x.detach().item() for x in (total, mel_l, stft_l, lin_l, flat_l, kl_l)]
+
+@torch.no_grad()
+def test_step(y):
+    y_mels, yhat_mels, yhat, mu, std = forward_vae(y, sample=False)
+    mel_l, stft_l, lin_l, flat_l = recon_losses(y, y_mels, yhat, yhat_mels)
+    return [x.item() for x in (weighted_rec(mel_l, stft_l, lin_l, flat_l), mel_l, stft_l, lin_l, flat_l)]
+
+def train():
+    keys = ["train", "test", "mel", "stft", "lin", "flat", "kld", "test_mel", "test_stft", "test_lin", "test_flat", "beta", "lr"]
+    hist = {k: [] for k in keys}
+    for epoch in range(epochs):
+        t0 = time.time()
+        beta = ae_beta_values[epoch]
+        encoder.train(); decoder.train()
+        tr = np.mean([train_step(b.to(device), beta) for b in train_loader], axis=0)
+        encoder.eval(); decoder.eval()
+        te = np.mean([test_step(b.to(device)) for b in test_loader], axis=0)
+        for k, v in zip(keys, [tr[0], te[0], tr[1], tr[2], tr[3], tr[4], tr[5], te[1], te[2], te[3], te[4], beta, opt.param_groups[0]["lr"]]):
+            hist[k].append(float(v))
+        if save_weights and epoch % model_save_interval == 0:
+            save_all(epoch)
+        sched.step()
+        print(f"epoch {epoch+1} train {tr[0]:.4f} test {te[0]:.4f} | mel {tr[1]:.3f} stft {tr[2]:.3f} "
+            f"lin {tr[3]:.3f} flat {tr[4]:.3f} kl {tr[5]:.4f} | test mel {te[1]:.3f} stft {te[2]:.3f} "
+            f"lin {te[3]:.3f} flat {te[4]:.3f} | {time.time()-t0:.1f}s")
+    return hist
+
+
+def save_all(tag):
+    torch.save(encoder.state_dict(), f"{save_weights_path}encoder_weights_epoch_{tag}.pt")
+    torch.save(decoder.state_dict(), f"{save_weights_path}decoder_weights_epoch_{tag}.pt")
+
+
+def plot_training_history(h, file_name):
+    keys = [k for k in h if k not in ("beta", "lr")] + ["beta", "lr"]
+    fig, axs = plt.subplots(4, 4, figsize=(16, 12))
+    for ax, k in zip(axs.flat, keys):
+        ax.plot(np.arange(1, len(h[k]) + 1), h[k]); ax.set_title(k); ax.set_xlabel("epoch")
+    for ax in axs.flat[len(keys):]:
+        ax.axis("off")
+    plt.tight_layout(); plt.savefig(file_name, dpi=150); plt.close()
+
+
+def save_loss_as_csv(h, file_name):
+    with open(file_name, "w") as f:
+        w = csv.DictWriter(f, fieldnames=list(h.keys()), lineterminator="\n"); w.writeheader()
+        for i in range(len(h["train"])):
+            w.writerow({k: h[k][i] for k in h})
+
+
+# -------------------------------------------------------------------------------------------------
+# Inference helpers (deterministic: posterior mean)
+# -------------------------------------------------------------------------------------------------
+
+audio_test_waveforms = {i: load_mono(audio_data_path + audio_data_files[i]).unsqueeze(0)
+                        for i in range(len(audio_data_files)) if len(audio_test_starts_sec[i]) > 0}
+audio_test_file_indices = list(audio_test_waveforms.keys())
+
+
+@torch.no_grad()
+def encode_audio(waveform, sample=False):
+    # waveform: (1,N) -> latent timeline (1, Cz, Tz), original mel frame count T
+    encoder.eval()
+    mels = get_mels(safe(waveform).to(device)).clamp(min=mel_floor)
+    T = mels.shape[-1]
+    pad = (-T) % audio_mel_count_vae
+    if pad:
+        mels = F.pad(mels, (0, pad), mode="replicate")
+    mu, std = encoder(group_mels(mels))
+    z = Encoder.reparameterize(mu, std) if sample else mu
+    return ungroup_latents(z, mels.shape[0]), T
+
+
+@torch.no_grad()
+def decode_latents(z, T, file_name=None):
+    # offline decoding of a whole latent timeline (zero initial decoder state)
+    decoder.eval()
+    decoder.set_streaming(False)
+    mels = safe(decoder(z.to(device))[:, 0, :, :T])
+    wave = vocos_decode(mels).detach().cpu()
+    if file_name is not None:
+        torchaudio.save(file_name, wave.reshape(1, -1), audio_sample_rate)
+    return wave
+
+
+@torch.no_grad()
+def decode_latents_streaming(z, T, chunk_steps=1, file_name=None):
+    # simulates real-time use of the decoder: latent chunks are fed one after the other with cached state.
+    # Vocos is still run offline on the stitched mels.
+    decoder.eval()
+    decoder.set_streaming(True)
+    try:
+        mel_chunks = [decoder(z[..., i:i + chunk_steps].to(device))[:, 0] for i in range(0, z.shape[-1], chunk_steps)]
+    finally:
+        decoder.set_streaming(False)
+    mels = safe(torch.cat(mel_chunks, dim=-1)[:, :, :T])
+    wave = vocos_decode(mels).detach().cpu()
+    if file_name is not None:
+        torchaudio.save(file_name, wave.reshape(1, -1), audio_sample_rate)
+    return wave
+
+
+def create_ref_audio(waveform, file_name):
+    torchaudio.save(file_name, waveform, audio_sample_rate)
+
+
+@torch.no_grad()
+def create_voc_audio(waveform, file_name):
+    # plain Vocos resynthesis of the real mels (upper quality bound of the pipeline)
+    L, off = audio_window_length_vocos, audio_window_length_vocos // 2
+    env = torch.hann_window(L)
+    n = waveform.shape[1]
+    out = torch.zeros(n)
+    for i in range((n - L) // off + 1):
+        seg = safe(waveform[:, i * off:i * off + L]).to(device)
+        out[i * off:i * off + L] += vocos_decode(get_mels(seg)).detach().cpu()[0] * env
+    torchaudio.save(file_name, out.reshape(1, -1), audio_sample_rate)
+
+
+def create_2d_latent_space_representation(waveform, window_offset, max_windows=2000):
+    n = waveform.shape[1]
+    count = min((n - audio_window_length_vocos) // window_offset, max_windows)
+    enc = []
+    for i in range(count):
+        seg = waveform[:, i * window_offset:i * window_offset + audio_window_length_vocos]
+        z, _ = encode_audio(seg)
+        enc.append(safe(z[:, :, z.shape[-1] // 2]).cpu())      # central latent frame (avoids edge effects)
+    return torch.cat(enc, 0).numpy()
+
+
+def distinct_hsv_colors(n, s=0.8, v=0.9):
+    phi, h, cols = 0.618033988749895, 0.0, []
+    for _ in range(n):
+        cols.append((h % 1.0, s, v)); h += phi
+    return cols
+
+
+def create_audio_space_image(Z, ranges, file_name):
+    cols = [hsv_to_rgb(c) for c in distinct_hsv_colors(len(ranges))]
+    fig, ax = plt.subplots()
+    ax.scatter(Z[:, 0], Z[:, 1], s=0.1, c="grey", alpha=0.2)
+    for i, r in enumerate(ranges):
+        ax.scatter(Z[r[0]:r[1], 0], Z[r[0]:r[1], 1], marker="o", facecolors="none", s=10.0, linewidths=0.4, edgecolors=cols[i], alpha=0.5)
+    ax.set_xlabel("$c_1$"); ax.set_ylabel("$c_2$")
+    fig.savefig(file_name, dpi=600); plt.close()
+
+
+# -------------------------------------------------------------------------------------------------
+# Main
+# -------------------------------------------------------------------------------------------------
+
+if __name__ == "__main__":
+
+    if save_weights:
+        history = train()
+        save_loss_as_csv(history, f"{save_history_path}history_{epochs}.csv")
+        plot_training_history(history, f"{save_history_path}history_{epochs}.png")
+        save_all(epochs)
+
+        offset = audio_window_length_vocos // 2
+        all_enc, ranges, run = [], [], 0
+        for fi in audio_test_file_indices:
+            enc = create_2d_latent_space_representation(audio_test_waveforms[fi], offset)
+            for s in audio_test_starts_sec[fi]:
+                ranges.append([run + int(s * audio_sample_rate) // offset,
+                               run + int((s + audio_test_duration_sec) * audio_sample_rate) // offset])
+            all_enc.append(enc); run += enc.shape[0]
+        Z = TSNE(n_components=2, max_iter=5000, verbose=1).fit_transform(np.concatenate(all_enc, 0))
+        create_audio_space_image(Z, ranges, f"{save_path}/audio_space_plot_epoch_{epochs}.png")
+
+    for fi in audio_test_file_indices:
+        wf = audio_test_waveforms[fi]
+        tag = os.path.splitext(audio_data_files[fi])[0]
+        for s in audio_test_starts_sec[fi]:
+            a, b = int(s * audio_sample_rate), int((s + audio_test_duration_sec) * audio_sample_rate)
+            seg, name = wf[:, a:b], f"{tag}_{s}-{s + audio_test_duration_sec}"
+
+            create_ref_audio(seg, f"{save_audio_path}audio_ref_{name}.wav")
+            create_voc_audio(seg, f"{save_audio_path}audio_voc_{name}.wav")
+
+            z, T = encode_audio(seg)                                   # deterministic (mu)
+            decode_latents(z, T, f"{save_audio_path}rec_audio_epochs_{epochs}_{name}.wav")
+            decode_latents_streaming(z, T, 1, f"{save_audio_path}stream_audio_epochs_{epochs}_{name}.wav")
+
+            # perturbation: noise level increases over time in len(perturbation_sizes) steps
+            Tz = z.shape[-1]
+            step = max(1, Tz // len(perturbation_sizes))
+            sigma = torch.tensor([perturbation_sizes[min(i // step, len(perturbation_sizes) - 1)] for i in range(Tz)], device=z.device)
+            zp = z + torch.randn_like(z) * sigma.view(1, 1, -1)
+            decode_latents(zp, T, f"{save_audio_path}perturb_audio_{name}.wav")
+
+        # interpolation between consecutive test excerpts
+        starts = audio_test_starts_sec[fi]
+        for i in range(len(starts) - 1):
+            zs = []
+            for s in (starts[i], starts[i + 1]):
+                a, b = int(s * audio_sample_rate), int((s + audio_test_duration_sec) * audio_sample_rate)
+                z, T = encode_audio(wf[:, a:b]); zs.append(z)
+            n = min(zs[0].shape[-1], zs[1].shape[-1])
+            mix = torch.linspace(0, 1, n, device=zs[0].device).view(1, 1, -1)
+            zm = zs[0][..., :n] * (1 - mix) + zs[1][..., :n] * mix
+            decode_latents(zm, min(T, n * time_downsample),
+                           f"{save_audio_path}mix_audio_{tag}_{starts[i]}_{starts[i+1]}.wav")
