@@ -138,6 +138,20 @@ class FollowWindow(MainWindow):
         g.addWidget(self.smooth_check, 3, 0)
         g.addWidget(QtWidgets.QLabel("Time constant"), 3, 1)
         g.addWidget(self.smooth_spin, 3, 2)
+
+        def make_combo(label, row, attr, items):
+            combo = QtWidgets.QComboBox()
+            combo.addItems(items)
+            combo.setCurrentText(getattr(self.osc, attr))
+            combo.currentTextChanged.connect(lambda t: setattr(self.osc, attr, t))
+            g.addWidget(QtWidgets.QLabel(label), row, 0)
+            g.addWidget(combo, row, 1)
+
+        make_combo("Quaternion order", 4, "quat_order", ["xyzw", "wxyz"])
+        make_combo("Conversion", 5, "rotation_mode", ["direction", "euler"])
+        make_combo("World up axis", 6, "up_axis", ["y", "z"])
+        make_combo("Beam axis (local)", 7, "pointing_axis",
+                   ["+x", "-x", "+y", "-y", "+z", "-z"])
         return box
 
     # ---------- skeleton + mapping ----------

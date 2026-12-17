@@ -30,6 +30,10 @@ class OscController:
         self.tilt_offset = 0.0
         self.pan_sign = 1.0
         self.tilt_sign = 1.0
+        self.quat_order = "xyzw"          # incoming order: "xyzw" or "wxyz"
+        self.rotation_mode = "direction"  # "direction" or "euler" (legacy)
+        self.up_axis = "y"                # world up axis: "y" or "z"
+        self.pointing_axis = "+z"         # local axis that points along the light beam
         self.smoothing_enabled = False
         self.smoothing_time = 0.10        # time constant in seconds
         self.smoothing_reset_gap = 1.0    # restart smoothing after this long without data
@@ -93,6 +97,31 @@ class OscController:
         yaw = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
         return np.stack([roll, pitch, yaw], axis=1)
 
+    def _to_wxyz(self, q):
+        return q[:, [3, 0, 1, 2]] if self.quat_order == "xyzw" else q
+
+    def _pan_tilt_from_quaternions(self, q):
+        """q: (N,4) [w,x,y,z] -> (pan_deg, tilt_deg) arrays."""
+        if self.rotation_mode == "euler":
+            e = self._quaternions_to_euler(q)
+            return np.degrees(e[:, 2]), np.degrees(e[:, 1])
+        q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-9)
+        w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        cols = {
+            "x": np.stack([1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)], axis=1),
+            "y": np.stack([2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)], axis=1),
+            "z": np.stack([2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], axis=1),
+        }
+        sign = -1.0 if self.pointing_axis.startswith("-") else 1.0
+        d = sign * cols[self.pointing_axis[-1]]       # pointing direction in world frame
+        if self.up_axis == "y":
+            pan = np.arctan2(d[:, 0], d[:, 2])
+            tilt = np.arcsin(np.clip(d[:, 1], -1.0, 1.0))
+        else:
+            pan = np.arctan2(d[:, 1], d[:, 0])
+            tilt = np.arcsin(np.clip(d[:, 2], -1.0, 1.0))
+        return np.degrees(pan), np.degrees(tilt)
+
     @staticmethod
     def _wrap_deg(a):
         return (a + 180.0) % 360.0 - 180.0
@@ -117,9 +146,7 @@ class OscController:
         n = min(len(rotations), len(lights))
         if n == 0:
             return
-        euler = self._quaternions_to_euler(rotations[:n])
-        yaws = np.degrees(euler[:, 2])
-        pitches = np.degrees(euler[:, 1])
+        yaws, pitches = self._pan_tilt_from_quaternions(self._to_wxyz(rotations[:n]))
         now = time.perf_counter()
         for light, yaw, pitch in zip(lights[:n], yaws, pitches):
             yaw, pitch = self._smooth(light, float(yaw), float(pitch), now)
