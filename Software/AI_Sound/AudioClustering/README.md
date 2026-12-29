@@ -9,7 +9,18 @@ This tool answers the question *"which parts of this recording sound similar to 
 ## Functionality
 
 ### Excerpt extraction and feature computation
-On load, the audio file is sliced into short, overlapping excerpts (length and hop/offset are configurable, in milliseconds). For every excerpt, a set of audio descriptors is computed: RMS energy, chroma (STFT-based), mel spectrogram, MFCCs, spectral centroid, bandwidth, contrast, flatness, rolloff, zero-crossing rate, and tempogram. Each descriptor is stored as its own feature matrix (one row per excerpt), and any one of them can be selected as the basis for clustering.
+On load, the audio file is sliced into short, overlapping excerpts (length and hop/offset are configurable, in milliseconds). For every excerpt, a set of audio descriptors is computed: RMS energy, chroma (STFT-based), mel spectrogram, MFCCs, spectral centroid, bandwidth, contrast, flatness, rolloff, zero-crossing rate, tempogram, and pitch. Each descriptor is stored as its own feature matrix (one row per excerpt), and any one of them can be selected as the basis for clustering.
+
+The excerpt length is separate from the duration of the loaded file. The analysis needs at least 2048 samples per excerpt: at 48 kHz, set **excerpt length** to at least **0.043 s** in the interface. A file with a different sample rate can require a different minimum; if loading fails, use the minimum reported in the error and load the file again.
+
+Two pitch (fundamental frequency) analyses are available, both covering C2–C6 (65–1047 Hz):
+
+| Feature | Method | Voicing detection | Speed |
+|---|---|---|---|
+| `pitch yin` | YIN | periodicity (correlation at the detected period) | fast |
+| `pitch pyin` | probabilistic YIN, with Viterbi smoothing | probabilistic voiced/unvoiced detection | slow |
+
+Each excerpt is described by its median voiced pitch in MIDI semitones. Confidence is used to exclude unvoiced frames, not as a clustering dimension, so differences in confidence do not outweigh pitch. Excerpts with no voiced frames are represented by zero and can form an unpitched cluster. Both methods estimate a single fundamental frequency and work best on monophonic material; short excerpts and noisy or polyphonic material can produce unreliable estimates. Select a pitch feature alone to group by pitch, or combine it with others such as `mfcc`.
 
 ### Clustering
 Clustering is performed with k-means or mini-batch k-means (scikit-learn). Before fitting, each feature is z-score normalized across excerpts by default, since raw descriptor magnitudes differ by orders of magnitude (e.g. mel spectrogram energy vs. a spectral centroid in Hz) and unnormalized clustering would be dominated by whichever descriptor happens to have the largest scale. Normalization can be turned off from the GUI to compare behavior. The clustering method, cluster count, and normalization setting can all be changed live; changing any of them re-clusters immediately using the currently selected feature.

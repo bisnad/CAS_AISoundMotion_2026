@@ -1,3 +1,4 @@
+import math
 import numpy as np
 from PyQt5 import QtWidgets
 from PyQt5.QtCore import Qt, QTimer, QThread, QObject, pyqtSignal
@@ -289,7 +290,8 @@ class AudioGui(QtWidgets.QWidget):
         text = "hop {:.3f} s, about {} excerpts".format(offset_ms / 1000.0, count)
         minimum = cp.min_excerpt_length_ms(sample_rate)
         if length_ms < minimum:
-            text += " - length is below the analysis minimum of {:.3f} s at {} Hz".format(minimum / 1000.0, sample_rate)
+            text += " - set excerpt length to at least {:.3f} s at {} Hz".format(
+                math.ceil(minimum) / 1000.0, sample_rate)
         elif count > cp.MAX_EXCERPTS:
             text += " - above the limit of {}".format(cp.MAX_EXCERPTS)
         self.q_excerpt_info_label.setText(text)

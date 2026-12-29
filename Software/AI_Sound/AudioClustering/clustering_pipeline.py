@@ -17,6 +17,7 @@ Thread safety: all public methods take an RLock, so the GUI worker thread and
 the OSC thread can both call into it.
 """
 
+import math
 import threading
 import numpy as np
 
@@ -30,6 +31,8 @@ MAX_EXCERPTS = 50000
 FEATURES = {
     "root mean square":   (lambda x, sr: aa.rms(x), False),
     "zero crossing rate": (lambda x, sr: aa.zero_crossing_rate(x), False),
+    "pitch yin":          (lambda x, sr: aa.pitch_yin(x, sr), False),
+    "pitch pyin":         (lambda x, sr: aa.pitch_pyin(x, sr), True),
     "spectral centroid":  (lambda x, sr: aa.spectral_centroid(x, sr), False),
     "spectral bandwidth": (lambda x, sr: aa.spectral_bandwidth(x, sr), False),
     "spectral contrast":  (lambda x, sr: aa.spectral_contrast(x, sr), False),
@@ -98,9 +101,11 @@ def build_excerpts(waveform, sample_rate, excerpt_length_ms, excerpt_offset_ms):
     if offset_sc < 1:
         raise ValueError("excerpt offset is shorter than one sample")
     if length_sc < N_FFT:
+        minimum_ms = min_excerpt_length_ms(sample_rate)
         raise ValueError(
-            "excerpt length must be at least {:.1f} ms at {} Hz (the analysis uses a {}-sample FFT)".format(
-                min_excerpt_length_ms(sample_rate), sample_rate, N_FFT))
+            "excerpt length must be at least {:.1f} ms at {} Hz (the analysis uses a {}-sample FFT); "
+            "set excerpt length to at least {:.3f} s in the interface".format(
+                minimum_ms, sample_rate, N_FFT, math.ceil(minimum_ms) / 1000.0))
     if waveform.shape[0] < length_sc:
         raise ValueError("audio ({:.0f} ms) is shorter than one excerpt ({} ms)".format(
             waveform.shape[0] / sample_rate * 1000.0, excerpt_length_ms))
