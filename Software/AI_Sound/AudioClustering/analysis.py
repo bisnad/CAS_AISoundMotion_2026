@@ -75,6 +75,91 @@ def zero_crossing_rate(audio_excerpts, frame_length=2048, hop_length=512, center
     return zcr
 
 
+PITCH_FMIN = 65.4      # C2
+PITCH_FMAX = 1046.5    # C6
+
+
+def _pitch_features(f0, voiced):
+    """
+    Return one median voiced pitch in MIDI semitones per excerpt.
+    Zero denotes an excerpt with no voiced frames.
+    """
+    pitches = np.zeros((f0.shape[0], 1))
+    for i, (frequencies, mask) in enumerate(zip(f0, voiced)):
+        mask = mask & np.isfinite(frequencies) & (frequencies > 0)
+        if np.any(mask):
+            pitches[i, 0] = np.median(librosa.hz_to_midi(frequencies[mask]))
+    return pitches
+
+
+def _periodicity(audio_excerpt, f0, audio_sample_rate, frame_length, hop_length):
+    """
+    Normalized correlation (0..1) of each frame with itself shifted by one
+    pitch period. librosa.yin does not report how reliable its estimate is.
+    """
+    frames = librosa.util.frame(audio_excerpt, frame_length=frame_length, hop_length=hop_length)
+    periodicity = np.zeros(f0.shape[0])
+
+    for i, frequency in enumerate(f0):
+        lag = int(round(audio_sample_rate / frequency))
+        head, tail = frames[:-lag, i], frames[lag:, i]
+        norm = np.sqrt(np.dot(head, head) * np.dot(tail, tail))
+        if norm > 1e-9:
+            periodicity[i] = max(0.0, np.dot(head, tail) / norm)
+
+    return periodicity
+
+
+def pitch_yin(audio_excerpts, audio_sample_rate, fmin=PITCH_FMIN, fmax=PITCH_FMAX,
+              frame_length=2048, hop_length=512, center=False, voicing_threshold=0.5):
+
+    """
+    Fundamental frequency with YIN. Periodicity filters unvoiced frames;
+    clustering uses the median voiced pitch per excerpt.
+    """
+
+    f0_list, periodicity_list = [], []
+
+    for audio_excerpt in audio_excerpts:
+
+        f0 = librosa.yin(y=audio_excerpt, fmin=fmin, fmax=fmax, sr=audio_sample_rate,
+                         frame_length=frame_length, hop_length=hop_length, center=center)
+        y = np.pad(audio_excerpt, frame_length // 2) if center else audio_excerpt
+
+        f0_list.append(f0)
+        periodicity_list.append(_periodicity(y, f0, audio_sample_rate, frame_length, hop_length))
+
+    f0 = np.stack(f0_list, axis=0)
+    periodicity = np.stack(periodicity_list, axis=0)
+
+    return _pitch_features(f0, periodicity >= voicing_threshold)
+
+
+def pitch_pyin(audio_excerpts, audio_sample_rate, fmin=PITCH_FMIN, fmax=PITCH_FMAX,
+               frame_length=2048, hop_length=512, center=False):
+
+    """
+    Fundamental frequency with probabilistic YIN (pYIN): several YIN
+    thresholds plus Viterbi smoothing, with voiced/unvoiced detection. More
+    robust against octave errors than YIN, but much slower. Returns per
+    excerpt the median voiced pitch.
+    """
+
+    f0_list, voiced_list = [], []
+
+    for audio_excerpt in audio_excerpts:
+
+        f0, voiced, _ = librosa.pyin(
+            y=audio_excerpt, fmin=fmin, fmax=fmax, sr=audio_sample_rate,
+            frame_length=frame_length, hop_length=hop_length, center=center
+        )
+
+        f0_list.append(f0)
+        voiced_list.append(voiced)
+
+    return _pitch_features(np.stack(f0_list, axis=0), np.stack(voiced_list, axis=0))
+
+
 def chroma_stft(audio_excerpts, audio_sample_rate, n_fft=2048, hop_length=512, center=False, S_list=None):
 
     """

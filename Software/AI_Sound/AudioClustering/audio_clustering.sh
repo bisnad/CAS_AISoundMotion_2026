@@ -1,13 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Set the path of the directory that contains the python script
-SCRIPT_PATH=$(cd "$(dirname "$0")"; pwd -P)
+set -euo pipefail
 
-# Change into the directory that contains the python script
-cd "$SCRIPT_PATH"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+cd "$SCRIPT_DIR"
 
-# Run the Python script
-uv run audio_clustering.py
-
-# Exit shell
-exit 0
+export PYTORCH_ENABLE_MPS_FALLBACK="${PYTORCH_ENABLE_MPS_FALLBACK:-1}"
+exec uv run audio_clustering.py "$@"
